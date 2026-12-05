@@ -416,7 +416,14 @@ def make_prefill_step(
 
 
 def _cache_offset(cache) -> int:
-    return next((c.offset for c in cache if getattr(c, "offset", None) is not None), 0)
+    for c in cache:
+        if getattr(c, "offset", None) is not None:
+            return c.offset
+        # A layer's caches together (Qwen4: attention keys, indexer keys).
+        for inner in getattr(c, "caches", ()):
+            if getattr(inner, "offset", None) is not None:
+                return inner.offset
+    return 0
 
 
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):

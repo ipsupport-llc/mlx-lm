@@ -1112,6 +1112,75 @@ class MuseSparkImageInputs:
         return expanded, embeddings, cache_key
 
 
+class Qwen4ImageInputs:
+    """Qwen4 MoE images (models.qwen4_exp.processor): each <|image_pad|> of
+    the prompt becomes one per image token; the vision rows and the image's
+    mRoPE positions are set by the model's embed_inputs."""
+
+    # Lower than the checkpoint limit (16.7 MP) to keep prefill short, as
+    # for Qwen3.5.
+    MAX_PIXELS = 1_048_576
+
+    def __init__(self, model, config: dict, processor_config: dict):
+        from .models.qwen4_exp.processor import Processor
+
+        cfg = processor_config.get("image_processor", processor_config)
+        size = cfg.get("size", {})
+        base = Processor.from_config(config)
+        self.model = model
+        self.processor = Processor(
+            patch_size=base.patch_size,
+            merge_size=base.merge_size,
+            min_pixels=int(size.get("shortest_edge", base.min_pixels)),
+            max_pixels=min(
+                int(size.get("longest_edge", base.max_pixels)), self.MAX_PIXELS
+            ),
+            image_mean=tuple(cfg.get("image_mean", base.image_mean)),
+            image_std=tuple(cfg.get("image_std", base.image_std)),
+        )
+        self.image_token_id = model.args.image_token_id
+
+    def build(
+        self, prompt: List[int], images: List[bytes]
+    ) -> Tuple[List[int], mx.array, List[int]]:
+        n_placeholders = sum(1 for t in prompt if t == self.image_token_id)
+        if n_placeholders != len(images):
+            raise ValueError(
+                f"Chat template produced {n_placeholders} image placeholder(s) "
+                f"for {len(images)} image(s)."
+            )
+        # The model finds each image as a run of image tokens.
+        if any(a == b == self.image_token_id for a, b in zip(prompt, prompt[1:])):
+            raise ValueError("Two image placeholders with nothing between them.")
+        pixel_values, counts = [], []
+        for blob in images:
+            pixels, n = self.processor.preprocess_image(
+                np.asarray(_decode(blob).convert("RGB"))
+            )
+            pixel_values.append(pixels)
+            counts.append(n)
+        keys = [
+            _IMAGE_KEY_BASE + int.from_bytes(hashlib.sha256(b).digest()[:5], "big")
+            for b in images
+        ]
+        expanded, cache_key, img = [], [], 0
+        for tok in prompt:
+            if tok != self.image_token_id:
+                expanded.append(tok)
+                cache_key.append(tok)
+                continue
+            expanded += [self.image_token_id] * counts[img]
+            cache_key += [keys[img]] * counts[img]
+            img += 1
+        # The whole prompt: the server feeds the part past its prompt cache,
+        # and the model takes the image positions from there.
+        embeddings = self.model.embed_inputs(
+            mx.array(expanded)[None], pixel_values=pixel_values, whole_prompt=True
+        )[0]
+        mx.eval(embeddings)
+        return expanded, embeddings, cache_key
+
+
 def _special_token_ids(model_path) -> dict:
     """Added-token name -> id, from the model's tokenizer.json."""
     path = Path(model_path) / "tokenizer.json"
@@ -1137,7 +1206,16 @@ def vision_spans(cache_key: List[int]) -> List[Tuple[int, int]]:
 
 
 def load_image_inputs(model, model_path) -> Optional[ImageInputs]:
-    """ImageInputs for a vision-capable Gemma 4, Qwen3.5, LFM2-VL or Muse Spark model, else None."""
+    """ImageInputs for a vision-capable Gemma 4, Qwen3.5, Qwen4, LFM2-VL or Muse Spark model, else None."""
+    if getattr(model, "model_type", None) in ("qwen4_moe", "qwen4_exp"):
+        if "vision_tower" not in model.model:
+            return None
+        from .utils import _download, load_config
+
+        path = Path(_download(str(model_path)))
+        cfg_path = path / "preprocessor_config.json"
+        cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+        return Qwen4ImageInputs(model, load_config(path), cfg)
     if getattr(model, "model_type", None) in ("qwen3_5", "qwen3_5_moe"):
         if getattr(model, "vision_tower", None) is None:
             return None
