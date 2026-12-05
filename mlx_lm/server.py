@@ -1778,6 +1778,10 @@ class ResponseGenerator:
                     set_vision_spans(None)
                 if set_media_positions is not None:
                     set_media_positions(None)
+                # Qwen4: the image positions of a request that didn't finish.
+                clear_image_prompt = getattr(model, "clear_image_prompt", None)
+                if input_embeddings is not None and clear_image_prompt is not None:
+                    clear_image_prompt()
 
             if handoff is not None:
                 handoff.cache = cache[:n_main]

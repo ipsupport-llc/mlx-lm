@@ -1149,6 +1149,9 @@ class Qwen4ImageInputs:
                 f"Chat template produced {n_placeholders} image placeholder(s) "
                 f"for {len(images)} image(s)."
             )
+        # The model finds each image as a run of image tokens.
+        if any(a == b == self.image_token_id for a, b in zip(prompt, prompt[1:])):
+            raise ValueError("Two image placeholders with nothing between them.")
         pixel_values, counts = [], []
         for blob in images:
             pixels, n = self.processor.preprocess_image(

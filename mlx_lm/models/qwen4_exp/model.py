@@ -118,7 +118,9 @@ class Qwen4ExpModel(nn.Module):
             return None
         if "vision_tower" not in self:
             return None
-        return cache[self.first_attention][2]
+        caches = cache[self.first_attention].caches
+        # A prompt cache saved without the position state (before image input).
+        return caches[2] if len(caches) > 2 else None
 
 
 class Model(nn.Module):
@@ -162,6 +164,10 @@ class Model(nn.Module):
         if prompt.start >= prompt.deltas.shape[0]:
             self._image_prompt = None
         return deltas
+
+    def clear_image_prompt(self) -> None:
+        """Drops the image positions of an image request that didn't finish."""
+        self._image_prompt = None
 
     def embed_inputs(
         self,

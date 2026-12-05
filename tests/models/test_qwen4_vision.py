@@ -95,6 +95,22 @@ class TestQwen4Vision(unittest.TestCase):
         self.assertNotIn(IMG, key)
         with self.assertRaises(ValueError):
             self.inputs.build(prompt, images[:1])
+        # The model finds an image as a run of image tokens.
+        with self.assertRaises(ValueError):
+            self.inputs.build([10, IMG, IMG, 12], images)
+
+    def test_cache_without_the_position_state(self):
+        # A prompt cache saved before image input has two caches per attention
+        # layer: text still runs on it.
+        from mlx_lm.generate import _cache_offset
+        from mlx_lm.models.cache import CacheList
+
+        cache = make_prompt_cache(self.model)
+        cache = [
+            CacheList(*c.caches[:2]) if isinstance(c, CacheList) else c for c in cache
+        ]
+        self.model(mx.array([[5, 6, 7, 8]]), cache=cache)
+        self.assertEqual(_cache_offset(cache), 4)
 
     def test_prefill_past_the_prompt_cache(self):
         # Turn 2 extends turn 1, which is in the cache: only its tail is fed,
