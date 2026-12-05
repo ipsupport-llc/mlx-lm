@@ -3,6 +3,7 @@
 """Image processors of multimodal models, one module per model."""
 
 from mlx_lm.models.inkling2 import processor as inkling2
+from mlx_lm.models.qwen4_exp import processor as qwen4_exp
 from mlx_lm.utils import model_package
 
 from . import muse_spark
@@ -11,6 +12,7 @@ from . import muse_spark
 PROCESSORS = {
     "inkling2": inkling2.Processor,
     "muse_spark": muse_spark.Processor,
+    "qwen4_exp": qwen4_exp.Processor,
 }
 
 

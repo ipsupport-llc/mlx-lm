@@ -1661,6 +1661,8 @@ def save_config(
         "muse_spark",
         "inkling2",
         "inkling2_loop",
+        "qwen4_moe",
+        "qwen4_exp",
     ):
         config.pop("vision_config", None)
     if "quantization" in config:
