@@ -97,12 +97,9 @@ def stock_mask(indexer, x, cache):
 def count_paths():
     """Count the attention calls past the budget: (picked keys only, dense mask)."""
     sparse = layers.Attention._sparse_attention
-    with (
-        patch.object(
-            layers.Attention, "_sparse_attention", autospec=True, side_effect=sparse
-        ) as s,
-        patch.object(layers, "_key_mask", wraps=layers._key_mask) as m,
-    ):
+    with patch.object(
+        layers.Attention, "_sparse_attention", autospec=True, side_effect=sparse
+    ) as s, patch.object(layers, "_key_mask", wraps=layers._key_mask) as m:
         yield lambda: (s.call_count, m.call_count)
 
 
@@ -257,12 +254,10 @@ class TestQSASparse(unittest.TestCase):
                     sparse_prefill_fused=fused,
                 )
                 cache = make_prompt_cache(model)
-                with (
-                    count_paths() as counts,
-                    patch.object(sparse_attention, "indexed_attention", record),
-                    patch.object(
-                        sparse_attention, "default_variant", return_value=variant
-                    ),
+                with count_paths() as counts, patch.object(
+                    sparse_attention, "indexed_attention", record
+                ), patch.object(
+                    sparse_attention, "default_variant", return_value=variant
                 ):
                     out = [model(ids[:, s:e], cache=cache) for s, e in chunks]
                     outs.append(out + [model(ids)])
