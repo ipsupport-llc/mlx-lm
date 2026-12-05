@@ -453,7 +453,10 @@ class TokenizerWrapper:
         if self._thinking_kwarg != "enable_thinking" and "enable_thinking" in kwargs:
             kwargs[self._thinking_kwarg] = kwargs.pop("enable_thinking")
         if self._thinking_kwarg not in kwargs:
-            kwargs[self._thinking_kwarg] = self.has_thinking
+            # A reasoning effort of "off" turns thinking off: Qwen4's template
+            # refuses enable_thinking=true together with it.
+            off = kwargs.get("reasoning_effort") in ("off", "none")
+            kwargs[self._thinking_kwarg] = self.has_thinking and not off
 
         if self._chat_template is not None:
             out = self._chat_template(*args, **kwargs)
