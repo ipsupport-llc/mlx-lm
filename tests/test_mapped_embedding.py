@@ -201,6 +201,12 @@ class TestMappedNGramTables(unittest.TestCase):
                 )
             self.assertTrue(mx.allclose(outs[0], outs[1], atol=1e-5).item())
 
+            # A table of the wrong shape isn't mapped: the strict load fails.
+            config["text_config"] = {**QWEN4_TEXT, "ngram_vocab_size_base": 211}
+            save_config(config, path / "config.json")
+            with self.assertRaises(ValueError):
+                load_model(path, model_config={"mmap_lookup_tables": True})
+
 
 if __name__ == "__main__":
     unittest.main()
