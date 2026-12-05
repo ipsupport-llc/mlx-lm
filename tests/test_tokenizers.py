@@ -198,6 +198,24 @@ class TestTokenizers(unittest.TestCase):
             "",
         )
 
+    def test_reasoning_effort_off_turns_thinking_off(self):
+        # Qwen4: enable_thinking=true with reasoning_effort=off is an error.
+        messages = [{"role": "user", "content": "hi"}]
+        tokenizer = make_tokenizer(
+            ["<think>", "</think>"],
+            chat_template=(
+                "{% if enable_thinking and reasoning_effort == 'off' %}"
+                "{{ raise_exception('conflict') }}{% endif %}"
+                "{{ 'on' if enable_thinking else 'off' }}"
+            ),
+        )
+        render = lambda **kw: tokenizer.apply_chat_template(
+            messages, tokenize=False, **kw
+        )
+        self.assertEqual(render(reasoning_effort="off"), "off")
+        self.assertEqual(render(reasoning_effort="low"), "on")
+        self.assertEqual(render(), "on")
+
     def test_find_token(self):
         # Check that _find returns a valid index when
         # searching for a think token in short system prompts

@@ -65,6 +65,7 @@ MODEL_REMAPPING = {
     "qwen3_5_moe_text": "qwen3_5_moe",
     "nemotron_h_puzzle": "nemotron_h",
     "inkling2_loop": "inkling2",
+    "qwen4_moe": "qwen4_exp",
 }
 
 MODEL_ARCHITECTURE_REMAPPING = {
