@@ -334,18 +334,21 @@ class Model(nn.Module):
             raise ValueError(
                 f"{positions.shape[0]} image tokens for {features.shape[0]} image features"
             )
-        return embeds.at[0, positions].add(
-            features.astype(embeds.dtype) - embeds[0, positions]
-        )
+        embeds[0, positions] = features.astype(embeds.dtype)
+        return embeds
 
     def sanitize(self, weights):
+        vision = ("vision_tower", "vision_adapter", "vision_projection")
+        # A text-only checkpoint whose config keeps vision_config.
+        if not any(k.removeprefix("model.").startswith(vision) for k in weights):
+            self.vision_tower = self.vision_adapter = self.vision_projection = None
         out = {}
         for k, v in weights.items():
             # Some checkpoints nest vision/text weights directly
             # (vision_tower.*), others under a top-level model. prefix
             # (model.vision_tower.*) -- check with that prefix stripped.
             bare = k[len("model.") :] if k.startswith("model.") else k
-            if bare.startswith(("vision_tower", "vision_adapter", "vision_projection")):
+            if bare.startswith(vision):
                 if self.vision_tower is None:
                     continue
                 k = bare.replace("vision_tower.vision_model.", "vision_tower.", 1)

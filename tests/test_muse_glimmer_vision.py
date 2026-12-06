@@ -4,9 +4,10 @@ import unittest
 
 import mlx.core as mx
 import numpy as np
+from mlx.utils import tree_flatten
 
 from mlx_lm.models import muse_glimmer
-from mlx_lm.models.muse_glimmer_vision import PatchEmbed, VisionConfig
+from mlx_lm.models.muse_glimmer_vision import PatchEmbed, VisionConfig, VisionModel
 
 TEXT = {
     "model_type": "muse_glimmer",
@@ -131,6 +132,30 @@ class TestMuseGlimmerVision(unittest.TestCase):
         self.assertIn("vision_tower.ln_pre.weight", out)
         self.assertIn("vision_adapter.fc1.weight", out)
         self.assertNotIn("vision_tower.position_ids", out)
+
+    def test_text_only_checkpoint_drops_the_tower(self):
+        # A text-only export whose config still has vision_config.
+        model = tiny_model()
+        model.sanitize({"model.embed_tokens.weight": mx.zeros((1,))})
+        self.assertIsNone(model.vision_tower)
+        names = [k for k, _ in tree_flatten(model.parameters())]
+        self.assertFalse(any(k.startswith("vision") for k in names))
+
+    def test_bf16_image_rows_are_the_features(self):
+        model = tiny_model()
+        model.set_dtype(mx.bfloat16)
+        grid = np.array([[1, 4, 4]])
+        pixels = mx.random.normal((16, 3 * 2 * 14 * 14)).astype(mx.bfloat16)
+        ids = mx.array([[5] + [IMAGE] * 4 + [6]])
+        embeds = model.embed_with_images(ids, pixels, grid)
+        features = model.image_features(pixels, grid)
+        self.assertEqual(features.dtype, mx.bfloat16)
+        self.assertTrue(mx.array_equal(embeds[0, 1:5], features))
+
+    def test_silu_activation(self):
+        c = VisionConfig.from_dict({**VISION, "hidden_act": "silu"})
+        self.assertEqual(c.hidden_act, "silu")
+        VisionModel(c)
 
 
 if __name__ == "__main__":

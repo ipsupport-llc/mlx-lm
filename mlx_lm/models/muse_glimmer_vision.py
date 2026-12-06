@@ -63,6 +63,10 @@ def _activation(name: str):
         return nn.gelu
     if name in ("gelu_pytorch_tanh", "gelu_new", "gelu_fast"):
         return nn.gelu_approx
+    if name in ("silu", "swish"):
+        return nn.silu
+    if name == "relu":
+        return nn.relu
     raise ValueError(f"Unsupported vision activation: {name}")
 
 
@@ -180,11 +184,14 @@ def rotate_half(x: mx.array) -> mx.array:
 def apply_rotary_pos_emb_vision(
     q: mx.array, k: mx.array, cos: mx.array, sin: mx.array
 ) -> tuple[mx.array, mx.array]:
+    # In float32, then back to the input dtype (as transformers does).
+    dtype = q.dtype
+    q, k = q.astype(mx.float32), k.astype(mx.float32)
     cos = mx.expand_dims(cos, (0, 2))
     sin = mx.expand_dims(sin, (0, 2))
     q = (q * cos) + (rotate_half(q) * sin)
     k = (k * cos) + (rotate_half(k) * sin)
-    return q, k
+    return q.astype(dtype), k.astype(dtype)
 
 
 class VisionRotaryEmbedding(nn.Module):
