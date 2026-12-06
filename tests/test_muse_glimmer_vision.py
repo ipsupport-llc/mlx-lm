@@ -136,7 +136,12 @@ class TestMuseGlimmerVision(unittest.TestCase):
     def test_text_only_checkpoint_drops_the_tower(self):
         # A text-only export whose config still has vision_config.
         model = tiny_model()
-        model.sanitize({"model.embed_tokens.weight": mx.zeros((1,))})
+        model.sanitize(
+            {
+                "model.embed_tokens.weight": mx.zeros((1,)),
+                "vision_tower.position_ids": mx.zeros((1,)),
+            }
+        )
         self.assertIsNone(model.vision_tower)
         names = [k for k, _ in tree_flatten(model.parameters())]
         self.assertFalse(any(k.startswith("vision") for k in names))

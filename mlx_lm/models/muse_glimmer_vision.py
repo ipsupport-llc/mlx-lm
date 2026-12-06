@@ -185,13 +185,13 @@ def apply_rotary_pos_emb_vision(
     q: mx.array, k: mx.array, cos: mx.array, sin: mx.array
 ) -> tuple[mx.array, mx.array]:
     # In float32, then back to the input dtype (as transformers does).
-    dtype = q.dtype
+    q_dtype, k_dtype = q.dtype, k.dtype
     q, k = q.astype(mx.float32), k.astype(mx.float32)
     cos = mx.expand_dims(cos, (0, 2))
     sin = mx.expand_dims(sin, (0, 2))
     q = (q * cos) + (rotate_half(q) * sin)
     k = (k * cos) + (rotate_half(k) * sin)
-    return q.astype(dtype), k.astype(dtype)
+    return q.astype(q_dtype), k.astype(k_dtype)
 
 
 class VisionRotaryEmbedding(nn.Module):

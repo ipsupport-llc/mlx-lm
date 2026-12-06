@@ -340,7 +340,10 @@ class Model(nn.Module):
     def sanitize(self, weights):
         vision = ("vision_tower", "vision_adapter", "vision_projection")
         # A text-only checkpoint whose config keeps vision_config.
-        if not any(k.removeprefix("model.").startswith(vision) for k in weights):
+        if not any(
+            k.removeprefix("model.").startswith(vision) and "position_ids" not in k
+            for k in weights
+        ):
             self.vision_tower = self.vision_adapter = self.vision_projection = None
         out = {}
         for k, v in weights.items():
