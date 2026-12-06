@@ -100,8 +100,15 @@ def map_lookup_tables(model: nn.Module, weights: dict, sources: dict) -> list:
         return []
     indexes = {}
     mapped = []
+
+    def declared(path):
+        # A table by name, or an entry of a list of tables by the list's name
+        # (Qwen4's n-gram tables: `ngram_embedding.<head>`).
+        *head, last = path.split(".")
+        return last in names or (last.isdigit() and bool(head) and head[-1] in names)
+
     for path, module in list(model.named_modules()):
-        if path.rsplit(".", 1)[-1] not in names:
+        if not declared(path):
             continue
         if not isinstance(module, (nn.Embedding, nn.QuantizedEmbedding)):
             continue
@@ -119,12 +126,20 @@ def map_lookup_tables(model: nn.Module, weights: dict, sources: dict) -> list:
             quantized = isinstance(module, nn.QuantizedEmbedding)
             if quantized != ("scales" in parts):
                 continue
+            # The load's strict check never sees a mapped table: one whose
+            # tensors or shapes differ from the module's stays loaded, so
+            # load_weights reports it.
+            expected = {
+                k: v.shape for k, v in module.parameters().items() if k in parts
+            }
+            if len(expected) != len(parts) or len(module.parameters()) != len(parts):
+                continue
             rows = {}
             for part, (file, name) in parts.items():
                 if file not in indexes:
                     indexes[file] = safetensors_index(file)
                 offset, dtype, shape = indexes[file][name]
-                if dtype not in _DTYPES:
+                if dtype not in _DTYPES or tuple(shape) != tuple(expected[part]):
                     break
                 rows[part] = _Rows(file, offset, dtype, shape)
             # A dtype it can't read: the table stays loaded.
@@ -145,7 +160,11 @@ def map_lookup_tables(model: nn.Module, weights: dict, sources: dict) -> list:
                     if isinstance(parent, list)
                     else getattr(parent, part)
                 )
-            setattr(parent, path.rsplit(".", 1)[-1], replacement)
+            last = path.rsplit(".", 1)[-1]
+            if isinstance(parent, list):
+                parent[int(last)] = replacement
+            else:
+                setattr(parent, last, replacement)
             for part in parts:
                 weights.pop(f"{path}.{part}")
             mapped.append(path)

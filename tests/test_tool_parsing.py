@@ -1,17 +1,26 @@
 # Copyright © 2026 Apple Inc.
 
+
+import json
 import unittest
 
 from mlx_lm.tool_parsers import (
+    deepseek_dsml,
     function_gemma,
     gemma4,
     glm47,
+    granite,
     json_tools,
     kimi_k2,
     kimi_k3,
+    llm_jp_harmony,
     longcat,
+    minicpm5,
     minimax_m2,
+    minimax_m3,
     mistral,
+    muse_spark,
+    olmo3,
     pythonic,
     qwen3_coder,
 )
@@ -36,8 +45,25 @@ class TestToolParsing(unittest.TestCase):
                 json_tools,
             ),
             (
+                '>\n<｜DSML｜invoke name="multiply">\n<｜DSML｜parameter name="a" string="false">12234585</｜DSML｜parameter>\n<｜DSML｜parameter name="b" string="false">48838483920</｜DSML｜parameter>\n</｜DSML｜invoke>\n',
+                deepseek_dsml,
+            ),
+            (
                 '<invoke name="multiply">\n<parameter name="a">12234585</parameter>\n<parameter name="b">48838483920</parameter>\n</invoke>',
                 minimax_m2,
+            ),
+            (
+                '<function name="multiply"><param name="a">12234585</param><param name="b">48838483920</param></function>',
+                minicpm5,
+            ),
+            (
+                "]<]minimax[>[<tool_call>"
+                ']<]minimax[>[<invoke name="multiply">'
+                "]<]minimax[>[<a>12234585]<]minimax[>[</a>"
+                "]<]minimax[>[<b>48838483920]<]minimax[>[</b>"
+                "]<]minimax[>[</invoke>"
+                "]<]minimax[>[</tool_call>",
+                minimax_m3,
             ),
             (
                 "<function=multiply>\n<parameter=a>\n12234585\n</parameter>\n<parameter=b>\n48838483920\n</parameter>\n</function>",
@@ -54,6 +80,10 @@ class TestToolParsing(unittest.TestCase):
             (
                 "[multiply(a=12234585, b=48838483920)]",
                 pythonic,
+            ),
+            (
+                "multiply(a=12234585, b=48838483920)",
+                olmo3,
             ),
             (
                 'multiply[ARGS]{"a": 12234585, "b": 48838483920}',
@@ -106,8 +136,24 @@ class TestToolParsing(unittest.TestCase):
                 json_tools,
             ),
             (
+                '>\n<｜DSML｜invoke name="get_current_temperature">\n<｜DSML｜parameter name="location" string="true">London</｜DSML｜parameter>\n</｜DSML｜invoke>\n',
+                deepseek_dsml,
+            ),
+            (
                 '<invoke name="get_current_temperature">\n<parameter name="location">London</parameter>\n</invoke>',
                 minimax_m2,
+            ),
+            (
+                '<function name="get_current_temperature"><param name="location">London</param></function>',
+                minicpm5,
+            ),
+            (
+                "]<]minimax[>[<tool_call>"
+                ']<]minimax[>[<invoke name="get_current_temperature">'
+                "]<]minimax[>[<location>London]<]minimax[>[</location>"
+                "]<]minimax[>[</invoke>"
+                "]<]minimax[>[</tool_call>",
+                minimax_m3,
             ),
             (
                 "<function=get_current_temperature>\n<parameter=location>\nLondon\n</parameter>\n</function>",
@@ -124,6 +170,10 @@ class TestToolParsing(unittest.TestCase):
             (
                 '[get_current_temperature(location="London")]',
                 pythonic,
+            ),
+            (
+                'get_current_temperature(location="London")',
+                olmo3,
             ),
             (
                 'get_current_temperature[ARGS]{"location": "London"}',
@@ -184,6 +234,45 @@ class TestToolParsing(unittest.TestCase):
             {"name": "get_weather", "arguments": {"postal_code": "123", "days": 3}},
         )
 
+    def test_muse_spark(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "postal_code": {"type": "string"},
+                            "days": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+        test_case = (
+            '<atem:invoke name="get_weather">'
+            '<atem:parameter name="postal_code">123</atem:parameter>'
+            '<atem:parameter name="days">3</atem:parameter>'
+            "</atem:invoke>"
+        )
+        self.assertEqual(
+            muse_spark.parse_tool_call(test_case, tools),
+            {"name": "get_weather", "arguments": {"postal_code": "123", "days": 3}},
+        )
+        # Without a schema, values decode as JSON where they can.
+        self.assertEqual(
+            muse_spark.parse_tool_call(test_case + test_case),
+            [{"name": "get_weather", "arguments": {"postal_code": 123, "days": 3}}] * 2,
+        )
+        with self.assertRaises(ValueError):
+            muse_spark.parse_tool_call("no call here")
+
+    def test_longcat_no_args(self):
+        tool_call = longcat.parse_tool_call("get_current_time\n", None)
+        expected = {"name": "get_current_time", "arguments": {}}
+        self.assertEqual(tool_call, expected)
+
     def test_pythonic_single_quoted_args_with_commas(self):
         # LFM2.5 emits single-quoted strings; embedded commas must not truncate
         test_case = "[write(filePath='/tmp/hello.py', " "content='# Hello, world!')]"
@@ -240,6 +329,32 @@ class TestToolParsing(unittest.TestCase):
         self.assertEqual(tool_call["arguments"]["filters"], {"category": "books"})
         self.assertEqual(tool_call["arguments"]["tags"], ["fiction", "new"])
 
+    def test_qwen3_coder_untyped_param(self):
+        # Without a top-level "type", only JSON objects and arrays are parsed.
+        schema = {"anyOf": [{"type": "object"}, {"type": "array"}, {"type": "string"}]}
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {"type": "object", "properties": {"value": schema}},
+                },
+            }
+        ]
+        test_cases = [
+            ('{"kind": "new"}', {"kind": "new"}),
+            ('["a", "b"]', ["a", "b"]),
+            ("plain text", "plain text"),
+            ('["unfinished"', '["unfinished"'),
+            ("123", "123"),
+            ('"quoted"', '"quoted"'),
+        ]
+        for value, expected in test_cases:
+            with self.subTest(value=value):
+                call = f"<function=f><parameter=value>{value}</parameter></function>"
+                tool_call = qwen3_coder.parse_tool_call(call, tools)
+                self.assertEqual(tool_call["arguments"], {"value": expected})
+
     def test_pythonic_nested_args(self):
         # Containers are rendered with tojson, so they hold true/false/null.
         test_case = (
@@ -274,6 +389,25 @@ class TestToolParsing(unittest.TestCase):
         for test_case in ['[manim-video(mode="plan")]', 'get_time(location="Paris")']:
             with self.assertRaises(ValueError):
                 pythonic.parse_tool_call(test_case, None)
+
+    def test_granite(self):
+        test_cases = [
+            '{"name": "get_current_weather", "arguments": {"city": "Boston"}}',
+            '{"name": "get_current_weather", "arguments": {"city": "Boston"}}}',
+            '{"name": "get_current_weather", "arguments": {"city": "Boston"}}}}}}',
+            '{"name": "get_current_weather", "arguments": {"location": {"city": "Boston"}}}}',
+        ]
+
+        for test_case in test_cases:
+            with self.subTest(test_case=test_case):
+                tool_call = granite.parse_tool_call(test_case, None)
+                self.assertEqual(tool_call["name"], "get_current_weather")
+                self.assertIn("city", str(tool_call["arguments"]))
+
+        with self.assertRaises(json.JSONDecodeError):
+            granite.parse_tool_call(
+                '{"name": "get_current_weather", "arguments": {}} trailing junk', None
+            )
 
     def test_gemma4(self):
         # Nested object
@@ -352,6 +486,39 @@ class TestToolParsing(unittest.TestCase):
         self.assertEqual(tool_call["name"], "skill_manage")
         self.assertEqual(tool_call["arguments"]["action"], "create")
         self.assertIn("{", tool_call["arguments"]["content"])
+
+    def test_llm_jp_harmony(self):
+        # Recipient in the role header, as the LLM-jp-4.1 template renders it;
+        # the tokenizer decodes a space after every special token.
+        call = llm_jp_harmony.parse_tool_call(
+            'get_weather<|channel|> commentary <|constrain|>  json<|message|> {"city": "Tokyo"}'
+        )
+        self.assertEqual(call, {"name": "get_weather", "arguments": {"city": "Tokyo"}})
+
+        # Recipient in the channel header
+        call = llm_jp_harmony.parse_tool_call(
+            'get_weather <|constrain|>  json<|message|> {"city": "Osaka"}'
+        )
+        self.assertEqual(call, {"name": "get_weather", "arguments": {"city": "Osaka"}})
+
+        # Nested arguments and a name with dots
+        call = llm_jp_harmony.parse_tool_call(
+            "spotify.play<|channel|> commentary <|constrain|>  json<|message|> "
+            '{"artist": "Taylor Swift", "options": {"shuffle": true, "n": 2}}'
+        )
+        self.assertEqual(call["name"], "spotify.play")
+        self.assertEqual(
+            call["arguments"],
+            {"artist": "Taylor Swift", "options": {"shuffle": True, "n": 2}},
+        )
+
+        # Empty body
+        call = llm_jp_harmony.parse_tool_call("ping<|channel|> commentary<|message|> ")
+        self.assertEqual(call, {"name": "ping", "arguments": {}})
+
+        # Truncated JSON
+        with self.assertRaises(ValueError):
+            llm_jp_harmony.parse_tool_call('get_weather<|message|> {"city": "To')
 
     def test_mistral(self):
         # Single call with trailing natural-language text.
@@ -577,6 +744,110 @@ class TestToolParsing(unittest.TestCase):
                 '<|open|>call index="1"<|sep|><|close|>call<|sep|>', None
             )
 
+    def test_minicpm5(self):
+        properties = {
+            "city": {"type": "string"},
+            "days": {"type": "integer"},
+            "metric": {"type": "boolean"},
+            "note": {"type": ["string", "null"]},
+            "opts": {"type": "object"},
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "g",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"nums": {"type": "array"}},
+                    },
+                },
+            },
+        ]
+        test_cases = [
+            # Markers stripped, as the server passes it.
+            (
+                '"f"><param name="city">Paris</param><param name="days">3</param>'
+                '<param name="metric">true</param>',
+                {"city": "Paris", "days": 3, "metric": True},
+            ),
+            (
+                "<function name='f'>\n<param name='city'> Paris </param>\n</function>",
+                {"city": "Paris"},
+            ),
+            (
+                '<function name="f"><param name="days">3</param>'
+                '<param name="city"><![CDATA[a\n<b>&</b>\n]]></param></function>',
+                {"days": 3, "city": "a\n<b>&</b>\n"},
+            ),
+            # Truncated: complete params survive.
+            (
+                '"f"><param name="city">Paris</param><param name="days">3',
+                {"city": "Paris"},
+            ),
+            ('<function name="f"><param name="city"></param></function>', {"city": ""}),
+            # Nullable keeps its value; "None" stays a string.
+            ('"f"><param name="note">Paris</param>', {"note": "Paris"}),
+            ('"f"><param name="city">None</param>', {"city": "None"}),
+            # History renders dicts in Python style.
+            (
+                '"f"><param name="opts">' "{'unit': 'c'}</param>",
+                {"opts": {"unit": "c"}},
+            ),
+        ]
+        for text, arguments in test_cases:
+            with self.subTest(text=text):
+                tool_call = minicpm5.parse_tool_call(text, tools)
+                self.assertEqual(tool_call, {"name": "f", "arguments": arguments})
+
+        tool_calls = minicpm5.parse_tool_call(
+            '<function name="f"><param name="days">3</param></function>\n'
+            '<function name="g"><param name="nums">[1, 2]</param></function>\n'
+            '<function name="h"></function>',
+            tools,
+        )
+        self.assertEqual(
+            tool_calls,
+            [
+                {"name": "f", "arguments": {"days": 3}},
+                {"name": "g", "arguments": {"nums": [1, 2]}},
+                {"name": "h", "arguments": {}},
+            ],
+        )
+
+        with self.assertRaises(ValueError):
+            minicpm5.parse_tool_call("no call here", tools)
+
+    def test_olmo3(self):
+        # Multiple tool calls
+        test_case = 'search(query="weather")\n' 'read_file(path="/tmp/test.txt")'
+        tool_calls = olmo3.parse_tool_call(test_case, None)
+        self.assertIsInstance(tool_calls, list)
+        self.assertEqual(len(tool_calls), 2)
+        self.assertEqual(
+            tool_calls[0], {"name": "search", "arguments": {"query": "weather"}}
+        )
+        self.assertEqual(
+            tool_calls[1],
+            {"name": "read_file", "arguments": {"path": "/tmp/test.txt"}},
+        )
+
+        # JSON literals are accepted (true/false/null instead of Python literals)
+        test_case = 'configure(enabled=true, name="x", missing=null)'
+        tool_call = olmo3.parse_tool_call(test_case, None)
+        self.assertEqual(tool_call["name"], "configure")
+        self.assertEqual(
+            tool_call["arguments"],
+            {"enabled": True, "name": "x", "missing": None},
+        )
+
     def test_minimax_m2(self):
         test_case = (
             '<invoke name="search">\n'
@@ -592,6 +863,114 @@ class TestToolParsing(unittest.TestCase):
         ]
         tool_calls = minimax_m2.parse_tool_call(test_case, None)
         self.assertEqual(expected, tool_calls)
+
+    def test_muse_spark_without_markers(self):
+        # The server strips the markers.
+        test_case = (
+            '\n<atem:invoke name="search">\n'
+            '<atem:parameter name="query">weather in Paris</atem:parameter>'
+            '<atem:parameter name="limit">5</atem:parameter>'
+            '<atem:parameter name="ratio">0.5</atem:parameter>'
+            '<atem:parameter name="safe">true</atem:parameter>'
+            '<atem:parameter name="tags">["a", "b"]</atem:parameter>'
+            '<atem:parameter name="filters">{"unit": "c"}</atem:parameter>\n'
+            "</atem:invoke>\n"
+        )
+        self.assertEqual(
+            muse_spark.parse_tool_call(test_case, None),
+            {
+                "name": "search",
+                "arguments": {
+                    "query": "weather in Paris",
+                    "limit": 5,
+                    "ratio": 0.5,
+                    "safe": True,
+                    "tags": ["a", "b"],
+                    "filters": {"unit": "c"},
+                },
+            },
+        )
+
+        test_case = (
+            '<atem:invoke name="write">\n'
+            '<atem:parameter name="content">line 1\n  </atem:invoke>\n"quoted" line\n'
+            "</atem:parameter>\n</atem:invoke>"
+        )
+        tool_call = muse_spark.parse_tool_call(test_case, None)
+        self.assertEqual(
+            tool_call,
+            {
+                "name": "write",
+                "arguments": {"content": 'line 1\n  </atem:invoke>\n"quoted" line'},
+            },
+        )
+
+        # Any name without a double quote, also after another attribute.
+        test_case = (
+            '<atem:invoke name="f">\n'
+            '<atem:parameter name="a:b">1</atem:parameter>\n'
+            '<atem:parameter type="text" name="max tokens">two words</atem:parameter>\n'
+            "</atem:invoke>"
+        )
+        self.assertEqual(
+            muse_spark.parse_tool_call(test_case, None),
+            {"name": "f", "arguments": {"a:b": 1, "max tokens": "two words"}},
+        )
+
+        test_case = (
+            '<atem:invoke name="get_time">\n'
+            '<atem:parameter name="city">Paris</atem:parameter>\n'
+            "</atem:invoke>\n"
+            '<atem:invoke name="clock.now">\n</atem:invoke>\n'
+        )
+        self.assertEqual(
+            muse_spark.parse_tool_call(test_case, None),
+            [
+                {"name": "get_time", "arguments": {"city": "Paris"}},
+                {"name": "clock.now", "arguments": {}},
+            ],
+        )
+
+        with self.assertRaises(ValueError):
+            muse_spark.parse_tool_call("no call here", None)
+
+    def test_qwen3_coder_large_integer(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "record_id": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+
+        for value, expected in (
+            # First integer that is not exactly representable by an IEEE-754 float.
+            ("9007199254740993", 9007199254740993),
+            ("140.0", 140),
+        ):
+            with self.subTest(value=value):
+                text = (
+                    "<function=lookup>"
+                    f"<parameter=record_id>{value}</parameter>"
+                    "</function>"
+                )
+
+                tool_call = qwen3_coder.parse_tool_call(text, tools)
+
+                self.assertEqual(
+                    tool_call,
+                    {
+                        "name": "lookup",
+                        "arguments": {"record_id": expected},
+                    },
+                )
 
     def test_qwen3_coder_iso_date(self):
         """Qwen3 coder parser should not crash on ISO 8601 dates."""
@@ -713,6 +1092,150 @@ class TestToolParsing(unittest.TestCase):
         )
         tool_call = qwen3_coder.parse_tool_call(test_case, tools)
         self.assertEqual(tool_call["arguments"], {"path": "a>b"})
+
+    def test_minimax_m3(self):
+        # Multiple tool calls in a single <tool_call> block (M3 wraps all
+        # invokes in one wrapper per its chat template instructions).
+        test_case = (
+            "]<]minimax[>[<tool_call>"
+            ']<]minimax[>[<invoke name="search">'
+            "]<]minimax[>[<query>weather]<]minimax[>[</query>"
+            "]<]minimax[>[</invoke>"
+            ']<]minimax[>[<invoke name="read_file">'
+            "]<]minimax[>[<path>/tmp/test.txt]<]minimax[>[</path>"
+            "]<]minimax[>[</invoke>"
+            "]<]minimax[>[</tool_call>"
+        )
+        expected = [
+            {"name": "search", "arguments": {"query": "weather"}},
+            {"name": "read_file", "arguments": {"path": "/tmp/test.txt"}},
+        ]
+        tool_calls = minimax_m3.parse_tool_call(test_case, None)
+        self.assertEqual(expected, tool_calls)
+
+        # Nested array of objects (mapping renders <key>val</key>;
+        # iterable renders <item>...</item> per M3's to_xml macro).
+        test_case = (
+            "]<]minimax[>[<tool_call>"
+            ']<]minimax[>[<invoke name="filter">'
+            "]<]minimax[>[<rules>"
+            "]<]minimax[>[<item>"
+            "]<]minimax[>[<field>city]<]minimax[>[</field>"
+            "]<]minimax[>[<value>Paris]<]minimax[>[</value>"
+            "]<]minimax[>[</item>"
+            "]<]minimax[>[<item>"
+            "]<]minimax[>[<field>year]<]minimax[>[</field>"
+            "]<]minimax[>[<value>2026]<]minimax[>[</value>"
+            "]<]minimax[>[</item>"
+            "]<]minimax[>[</rules>"
+            "]<]minimax[>[</invoke>"
+            "]<]minimax[>[</tool_call>"
+        )
+        expected = {
+            "name": "filter",
+            "arguments": {
+                "rules": [
+                    {"field": "city", "value": "Paris"},
+                    {"field": "year", "value": 2026},
+                ]
+            },
+        }
+        tool_call = minimax_m3.parse_tool_call(test_case, None)
+        self.assertEqual(expected, tool_call)
+
+        # Conversational prefix before the tool call (model often emits a
+        # short "I'll do X..." sentence before the <tool_call> wrapper).
+        test_case = (
+            "I'll look up the current time for you."
+            "]<]minimax[>[<tool_call>"
+            ']<]minimax[>[<invoke name="get_time">'
+            "]<]minimax[>[</invoke>"
+            "]<]minimax[>[</tool_call>"
+        )
+        expected = {"name": "get_time", "arguments": {}}
+        tool_call = minimax_m3.parse_tool_call(test_case, None)
+        self.assertEqual(expected, tool_call)
+
+        # No tool call in the text should raise ValueError.
+        with self.assertRaises(ValueError):
+            minimax_m3.parse_tool_call("just plain text, no tool call", None)
+
+        # Malformed argument XML must NOT silently become {} — that reaches
+        # OpenAI-compat clients as arguments: "{}", fails tool validation
+        # with no reason, and any narration the model emitted alongside the
+        # call stands as a phantom success. The parser surfaces an explicit
+        # __parse_error__ payload instead so the calling harness/model can
+        # see why and retry (observed in production agent loops).
+        test_case = (
+            "]<]minimax[>[<tool_call>"
+            ']<]minimax[>[<invoke name="exec">'
+            "]<]minimax[>[<command>ls & rm <oops"
+            "]<]minimax[>[</invoke>"
+            "]<]minimax[>[</tool_call>"
+        )
+        tool_call = minimax_m3.parse_tool_call(test_case, None)
+        self.assertEqual("exec", tool_call["name"])
+        self.assertIn("__parse_error__", tool_call["arguments"])
+
+        # Top-level non-object arguments (bare <item> list) also surface
+        # __parse_error__ — OpenAI arguments must be an object.
+        test_case = (
+            "]<]minimax[>[<tool_call>"
+            ']<]minimax[>[<invoke name="exec">'
+            "]<]minimax[>[<item>a]<]minimax[>[</item>"
+            "]<]minimax[>[</invoke>"
+            "]<]minimax[>[</tool_call>"
+        )
+        tool_call = minimax_m3.parse_tool_call(test_case, None)
+        self.assertIn("__parse_error__", tool_call["arguments"])
+
+    def test_olmo3_structured_arguments(self):
+        # Commas inside arrays, objects and strings don't split arguments.
+        self.assertEqual(
+            olmo3.parse_tool_call(
+                'f(nums=[1, 2], opts={"a": 1, "b": 2}, s="x, y", on=true, n=null)'
+            ),
+            {
+                "name": "f",
+                "arguments": {
+                    "nums": [1, 2],
+                    "opts": {"a": 1, "b": 2},
+                    "s": "x, y",
+                    "on": True,
+                    "n": None,
+                },
+            },
+        )
+
+    def test_deepseek_dsml_parallel(self):
+        # DSML puts multiple <｜DSML｜invoke> in one <｜DSML｜tool_calls> block = native
+        # parallel calls. The leading ">" is the leftover the server captures after the
+        # "<｜DSML｜tool_calls" prefix start marker (which drops the ">" that BPE merges).
+        test_case = (
+            ">\n"
+            '<｜DSML｜invoke name="get_weather">\n'
+            '<｜DSML｜parameter name="city" string="true">Tokyo</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>\n"
+            '<｜DSML｜invoke name="get_weather">\n'
+            '<｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>\n"
+        )
+        expected = [
+            {"name": "get_weather", "arguments": {"city": "Tokyo"}},
+            {"name": "get_weather", "arguments": {"city": "Paris"}},
+        ]
+        self.assertEqual(deepseek_dsml.parse_tool_call(test_case, None), expected)
+
+        # string="true" -> literal string; string="false" -> JSON-decoded value
+        test_case = (
+            '<｜DSML｜invoke name="calc">\n'
+            '<｜DSML｜parameter name="expr" string="true">2+2</｜DSML｜parameter>\n'
+            '<｜DSML｜parameter name="n" string="false">3</｜DSML｜parameter>\n'
+            '<｜DSML｜parameter name="tags" string="false">["a", "b"]</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>"
+        )
+        tc = deepseek_dsml.parse_tool_call(test_case, None)
+        self.assertEqual(tc["arguments"], {"expr": "2+2", "n": 3, "tags": ["a", "b"]})
 
 
 if __name__ == "__main__":

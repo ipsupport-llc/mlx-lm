@@ -6,9 +6,12 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
+import re
 import resource
 import shutil
+import struct
 from decimal import Decimal
 from pathlib import Path
 from textwrap import dedent
@@ -57,6 +60,12 @@ MODEL_REMAPPING = {
     "xverse": "llama",
     "lfm2_vl": "lfm2-vl",
     "gemma4_unified": "gemma4",  # encoder-free multimodal variant (the 12B): gemma4.Model with its vision_embedder
+    "deepseek_v41_text": "deepseek_v41",
+    "qwen3_5_text": "qwen3_5",
+    "qwen3_5_moe_text": "qwen3_5_moe",
+    "nemotron_h_puzzle": "nemotron_h",
+    "inkling2_loop": "inkling2",
+    "qwen4_moe": "qwen4_exp",
 }
 
 MODEL_ARCHITECTURE_REMAPPING = {
@@ -196,6 +205,182 @@ def _transform_awq_weights(
     return new_weights, mlx_quantization
 
 
+def _e4m3_decode_table() -> mx.array:
+    """Return a 256-entry ``float32`` LUT mapping every E4M3FN byte to its value.
+
+    OCP ``E4M3FN``: 1 sign / 4 exponent (bias 7) / 3 mantissa bits, no infinities, and
+    ``(exp=15, mant=7)`` reserved for NaN (max finite magnitude is therefore 448). This
+    matches the byte convention MLX uses for ``nvfp4`` scales (verified empirically).
+    """
+    table = []
+    for b in range(256):
+        s = (b >> 7) & 1
+        e = (b >> 3) & 0xF
+        m = b & 0x7
+        if e == 0:
+            val = (m / 8.0) * 2.0**-6  # subnormal
+        elif e == 15 and m == 7:
+            val = float("nan")
+        else:
+            val = (1.0 + m / 8.0) * 2.0 ** (e - 7)
+        table.append(-val if s else val)
+    return mx.array(table, dtype=mx.float32)
+
+
+# Built once; reused by every NVFP4 fold.
+_E4M3_DECODE_LUT = _e4m3_decode_table()
+
+
+def _f32_to_e4m3(x: mx.array) -> mx.array:
+    """Encode non-negative ``float32`` values to ``E4M3FN`` bytes (round-to-nearest-even).
+
+    Pure-MLX bit manipulation (MLX exposes no float8 dtype). Saturates to 448 on
+    overflow and flushes to the subnormal grid / zero on underflow. Inputs are assumed
+    ``>= 0`` (NVFP4 group scales are magnitudes), so the sign bit is always 0.
+    """
+    x = mx.maximum(x.astype(mx.float32), 0.0)
+    bits = x.view(mx.uint32)
+    fexp = (bits >> 23) & 0xFF  # fp32 exponent, bias 127
+    fman = bits & 0x7FFFFF  # fp32 mantissa, 23 bits
+
+    # Normal path: target E4M3 biased exponent e = (fexp - 127) + 7.
+    e = fexp.astype(mx.int32) - 120
+    drop = 20  # 23 -> 3 mantissa bits
+    round_bit = (fman >> (drop - 1)) & 1
+    sticky = (fman & ((1 << (drop - 1)) - 1)) != 0
+    mant3 = fman >> drop
+    roundup = round_bit & (sticky.astype(mx.uint32) | (mant3 & 1))
+    mant3 = mant3 + roundup
+    carry = mant3 >> 3  # mantissa overflowed past 7 -> bump exponent
+    mant3 = mant3 & 0x7
+    e = e + carry.astype(mx.int32)
+    # Saturate: e > 15, or the NaN slot (e == 15, mant == 7), clamps to 448 (e15 m6).
+    over = (e > 15) | ((e == 15) & (mant3 == 7))
+    e = mx.where(over, mx.array(15, mx.int32), e)
+    mant3 = mx.where(over, mx.array(6, mx.uint32), mant3)
+    normal_byte = (e.astype(mx.uint32) << 3) | mant3
+    normal_valid = e >= 1
+
+    # Subnormal path: value = m * 2^-9, so m = round(x * 512) (RNE). m == 8 lands
+    # exactly on the smallest normal (0x08 = e1 m0 = 2^-6), so it is encoded correctly.
+    sub = x * 512.0
+    sub_floor = mx.floor(sub)
+    frac = sub - sub_floor
+    sf = sub_floor.astype(mx.uint32)
+    up = (frac > 0.5) | ((frac == 0.5) & ((sf & 1) == 1))
+    sub_byte = sf + up.astype(mx.uint32)
+
+    byte = mx.where(normal_valid, normal_byte, sub_byte)
+    return byte.astype(mx.uint8)
+
+
+def _transform_compressed_tensors_nvfp4_weights(
+    weights: Dict[str, mx.array],
+    quantization_config: Dict[str, Any],
+) -> Dict[str, mx.array]:
+    """Fold compressed-tensors NVFP4 weights into MLX-native ``nvfp4`` weights.
+
+    A ``nvfp4-pack-quantized`` checkpoint stores, per quantized Linear:
+
+    - ``<p>.weight_packed``       ``uint8``  ``[out, in // 2]``  (2x E2M1 per byte)
+    - ``<p>.weight_scale``        ``uint8``  ``[out, in // 16]`` (E4M3 per group of 16,
+      loaded by ``mx.load`` as raw bytes -- the same byte layout MLX uses for nvfp4 scales)
+    - ``<p>.weight_global_scale`` ``float32`` ``[1]`` (per-tensor; the real weight is
+      ``fp4 * weight_scale / weight_global_scale``)
+
+    MLX ``nvfp4`` ``QuantizedLinear`` expects ``<p>.weight`` (``uint32``) plus
+    ``<p>.scales`` (``uint8`` E4M3) and is single-level: the per-tensor global scale is
+    not representable (and is rejected on the Metal backend). Both decodes are linear in
+    the FP4 codes, so the global scale can be folded directly into the per-group E4M3
+    scales: ``scale_mlx = E4M3(weight_scale / global_scale)``. We keep the original packed
+    E2M1 codes bit-exact (only the per-group scales are re-encoded once), avoiding the
+    weight dequantize/re-quantize round-trip entirely.
+    """
+    packed_suffix = ".weight_packed"
+
+    new_weights = {}
+    for key in list(weights.keys()):
+        if key.endswith(packed_suffix):
+            prefix = key[: -len(packed_suffix)]
+            packed = weights[key]
+            scale = weights[f"{prefix}.weight_scale"]
+            global_scale = weights[f"{prefix}.weight_global_scale"].astype(mx.float32)
+
+            # weight_packed is uint8 [out, in//2]; reinterpret as uint32 [out, in//8]
+            # to match MLX's nvfp4 weight layout (bit-identical, no data movement).
+            new_weights[f"{prefix}.weight"] = packed.view(mx.uint32)
+
+            # Fold the per-tensor global scale into the per-group E4M3 scales:
+            # decode E4M3 -> divide by global scale -> re-encode E4M3. The FP4 codes are
+            # untouched, so this only re-rounds the (much smaller) scale tensor once.
+            decoded = _E4M3_DECODE_LUT[scale.astype(mx.uint32)]
+            new_weights[f"{prefix}.scales"] = _f32_to_e4m3(decoded / global_scale)
+        elif key.endswith(".weight_scale") or key.endswith(".weight_global_scale"):
+            # Consumed alongside their ``.weight_packed``.
+            continue
+        else:
+            new_weights[key] = weights[key]
+
+    return new_weights
+
+
+def _transform_compressed_tensors_int4_weights(
+    weights: Dict[str, mx.array],
+    quantization_config: Dict[str, Any],
+) -> Dict[str, mx.array]:
+    """Remap compressed-tensors INT4 ``pack-quantized`` weights to MLX affine weights.
+
+    A symmetric int4 ``pack-quantized`` checkpoint stores, per quantized Linear:
+
+    - ``<p>.weight_packed`` ``int32`` ``[out, in // 8]`` (8x int4 per word, LSB-first)
+    - ``<p>.weight_scale``  (``bf16``/``float``) ``[out, in // group_size]``
+    - ``<p>.weight_shape``  ``int64`` ``[2]`` (unused by MLX)
+
+    MLX affine ``QuantizedLinear`` uses the same int4 packing and dequantizes as
+    ``w * scale + bias``. Symmetric int4 stores values in ``[0, 15]`` representing
+    ``[-8, 7]``, i.e. ``value = packed - 8``, so we set ``bias = -8 * scale``. The packed
+    ``int32`` is bit-identical to MLX's ``uint32`` layout (reinterpreted via ``view``).
+    This is the model-agnostic version of the int4 remap in ``deepseek_v3.sanitize``.
+    """
+    weights_cfg = (
+        quantization_config.get("config_groups", {})
+        .get("group_0", {})
+        .get("weights", {})
+    )
+    group_size = weights_cfg.get("group_size", 32)
+    bits = weights_cfg.get("num_bits", 4)
+    packed_suffix = ".weight_packed"
+
+    new_weights = {}
+    for key in list(weights.keys()):
+        if key.endswith(packed_suffix):
+            prefix = key[: -len(packed_suffix)]
+            scale = weights[f"{prefix}.weight_scale"]
+            new_weights[f"{prefix}.weight"] = weights[key].view(mx.uint32)
+            new_weights[f"{prefix}.scales"] = scale
+            new_weights[f"{prefix}.biases"] = -(2 ** (bits - 1)) * scale
+        elif key.endswith(".weight_scale") or key.endswith(".weight_shape"):
+            # Consumed alongside their ``.weight_packed`` (shape is unused by MLX).
+            continue
+        else:
+            new_weights[key] = weights[key]
+
+    return new_weights, {"group_size": group_size, "bits": bits, "mode": "affine"}
+
+
+def model_package(config: dict) -> str:
+    """The package in ``mlx_lm.models`` of the model of a configuration."""
+    model_type = config["model_type"]
+    architectures = config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    for architecture in architectures:
+        remapped = MODEL_ARCHITECTURE_REMAPPING.get((model_type, architecture))
+        if remapped is not None:
+            return remapped
+    return MODEL_REMAPPING.get(model_type, model_type)
+
+
 def _get_classes(config: dict):
     """
     Retrieve the model and model args classes based on the configuration.
@@ -253,6 +438,7 @@ DEFAULT_ALLOW_PATTERNS = [
     "model*.safetensors",
     "*.py",
     "tokenizer.model",
+    "*.model",
     "*.tiktoken",
     "tiktoken.model",
     "*.txt",
@@ -326,9 +512,55 @@ def _compressed_tensors_quantization(quantization_config: dict) -> dict:
     )
 
 
+def _modelopt_quantization(quantization_config: dict) -> dict:
+    """Map a ModelOpt config to an MLX quantization dict.
+
+    config.json has the fields at the top level, hf_quant_config.json under
+    ``quantization``. NVFP4 always uses groups of 16.
+    """
+    fields = quantization_config.get("quantization", quantization_config)
+    algo = fields.get("quant_algo")
+    if algo != "NVFP4":
+        raise ValueError(f"Unsupported modelopt quant_algo: {algo}")
+    return {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+
+
+# transformers tags non-finite floats so config.json stays valid JSON, e.g.
+# {"__float__": "Infinity"}. Undo it or the value arrives as a dict.
+_FLOAT_TAG_KEY = "__float__"
+_FLOAT_TAGS = {
+    "Infinity": float("inf"),
+    "-Infinity": float("-inf"),
+    "NaN": float("nan"),
+}
+
+
+def _decode_tagged_floats(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        if set(obj) == {_FLOAT_TAG_KEY} and obj[_FLOAT_TAG_KEY] in _FLOAT_TAGS:
+            return _FLOAT_TAGS[obj[_FLOAT_TAG_KEY]]
+        return {k: _decode_tagged_floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_decode_tagged_floats(v) for v in obj]
+    return obj
+
+
+def _encode_tagged_floats(obj: Any) -> Any:
+    """Tag non-finite floats again, so a saved config stays valid JSON."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        if math.isnan(obj):
+            return {_FLOAT_TAG_KEY: "NaN"}
+        return {_FLOAT_TAG_KEY: "Infinity" if obj > 0 else "-Infinity"}
+    if isinstance(obj, dict):
+        return {k: _encode_tagged_floats(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_encode_tagged_floats(v) for v in obj]
+    return obj
+
+
 def load_config(model_path: Path) -> dict:
     with open(model_path / "config.json", "r") as f:
-        config = json.load(f)
+        config = _decode_tagged_floats(json.load(f))
 
     generation_config_file = model_path / "generation_config.json"
     if generation_config_file.exists():
@@ -381,7 +613,10 @@ def _adapt_prism_hadamard_repack(config: dict, model_path: Path) -> None:
     produced silently wrong output, since the activations must be rotated.
     """
     hadamard = config.get("hadamard")
-    if not isinstance(hadamard, dict) or hadamard.get("contract") != "prism.hadamard.v1":
+    if (
+        not isinstance(hadamard, dict)
+        or hadamard.get("contract") != "prism.hadamard.v1"
+    ):
         return
     if config.get("model_type") == "prism_hadamard_qwen35":
         # Saved after loading a repack by an mlx-lm that kept this block: the
@@ -404,9 +639,11 @@ def _adapt_prism_hadamard_repack(config: dict, model_path: Path) -> None:
     # own format (with it kept, loading a fused / converted repack failed).
     config.pop("hadamard")
     config["modules"] = [
-        {"path": path(n), "block": block, "embedding": False} for n in hadamard.get("forward_modules", [])
+        {"path": path(n), "block": block, "embedding": False}
+        for n in hadamard.get("forward_modules", [])
     ] + [
-        {"path": path(n), "block": block, "embedding": True} for n in hadamard.get("inverse_modules", [])
+        {"path": path(n), "block": block, "embedding": True}
+        for n in hadamard.get("inverse_modules", [])
     ]
     # The rotated modules are built already quantized (2-bit, group 128) by
     # prism_hadamard_qwen35; the only other quantized entries are the
@@ -421,20 +658,31 @@ def _adapt_prism_hadamard_repack(config: dict, model_path: Path) -> None:
     if jang_config.exists():
         with open(jang_config) as f:
             layout = json.load(f).get("layout", {})
-        config["zero_centered_norms"] = layout.get("language_norms") == "zero-centered-runtime-plus-one"
+        config["zero_centered_norms"] = (
+            layout.get("language_norms") == "zero-centered-runtime-plus-one"
+        )
 
 
 def _shape_quantization(module, weights, path, default):
-    """True (the default bits / group size) or the bits and group size the
-    weights at `path` were quantized with, when they differ: a weight file
-    added next to a model (e.g. an MTP head) can use other ones."""
+    """True (the default bits / group size / mode) or the ones the weights
+    at `path` were quantized with, when they differ: a weight file added
+    next to a model (e.g. an MTP head), or a projection sanitize() derives
+    (MLA), can use other ones."""
     weight = getattr(module, "weight", None)
+    if weight is None or f"{path}.weight" not in weights:
+        return True
+    # A non-affine pack (uint8 scales): the mode follows from bits and group.
     if (
         default.get("mode", "affine") != "affine"
-        or weight is None
-        or f"{path}.weight" not in weights
+        or weights[f"{path}.scales"].dtype == mx.uint8
     ):
-        return True
+        params = infer_quant_config(path, module, weights)
+        same = (params["group_size"], params["bits"], params["mode"]) == (
+            default["group_size"],
+            default["bits"],
+            default.get("mode", "affine"),
+        )
+        return True if same else params
     n_in = weight.shape[-1]
     n_groups = weights[f"{path}.scales"].shape[-1]
     n_packed = weights[f"{path}.weight"].shape[-1]
@@ -444,6 +692,106 @@ def _shape_quantization(module, weights, path, default):
     if (group_size, bits) == (default["group_size"], default["bits"]):
         return True
     return {"group_size": group_size, "bits": bits, "mode": "affine"}
+
+
+def infer_quant_config(path: str, module: nn.Module, weights: dict) -> dict:
+    """Recover the group_size, bits and mode a saved weight was packed with.
+
+    Use this for paths the per-tensor quantization map does not name, where the
+    top-level default can be wrong. ``module`` must still be unquantized.
+    """
+    scales = weights[f"{path}.scales"]
+    in_dims = module.weight.shape[-1]
+    group_size = in_dims // scales.shape[-1]
+    bits = (weights[f"{path}.weight"].shape[-1] * 32) // in_dims
+    # Only affine keeps the scales in the weight dtype. Each of the other modes
+    # allows exactly one (bits, group_size) pair.
+    if scales.dtype != mx.uint8:
+        return {"group_size": group_size, "bits": bits, "mode": "affine"}
+    if (bits, group_size) == (4, 16):
+        return {"group_size": group_size, "bits": bits, "mode": "nvfp4"}
+    if (bits, group_size) == (4, 32):
+        return {"group_size": group_size, "bits": bits, "mode": "mxfp4"}
+    if (bits, group_size) == (8, 32):
+        return {"group_size": group_size, "bits": bits, "mode": "mxfp8"}
+
+    raise ValueError(
+        f"Cannot infer the quantization mode of {path}: "
+        f"{bits} bits with group size {group_size}."
+    )
+
+
+def _load_safetensors_with_e8m0(path: str) -> Dict[str, mx.array]:
+    with open(path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header_bytes = f.read(header_len)
+        data_offset = 8 + header_len
+        header = json.loads(header_bytes)
+
+        e8m0_tensors: Dict[str, mx.array] = {}
+        remaining_header = {}
+        for name, meta in header.items():
+            if name == "__metadata__":
+                remaining_header[name] = meta
+                continue
+            if isinstance(meta, dict) and meta.get("dtype") == "F8_E8M0":
+                start, end = meta["data_offsets"]
+                f.seek(data_offset + start)
+                raw = f.read(end - start)
+                arr = mx.array(memoryview(raw), dtype=mx.uint8).reshape(meta["shape"])
+                e8m0_tensors[name] = arr
+            else:
+                remaining_header[name] = meta
+
+    if not e8m0_tensors:
+        # Shouldn't reach here if caller filtered correctly, but fall back anyway.
+        return dict(mx.load(path))
+
+    # Write a scratch safetensors without the F8_E8M0 entries so mx.load works.
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        prefix="mlx_lm_e8m0_", suffix=".safetensors", delete=False
+    ) as tmp:
+        scratch = Path(tmp.name)
+
+    try:
+        # Reassemble the remaining tensors into a new safetensors file.
+        # We only need their bytes; recompute tight offsets starting from 0.
+        new_header = {}
+        if "__metadata__" in remaining_header:
+            new_header["__metadata__"] = remaining_header["__metadata__"]
+        running = 0
+        payloads = []
+        with open(path, "rb") as src:
+            for name, meta in remaining_header.items():
+                if name == "__metadata__":
+                    continue
+                start, end = meta["data_offsets"]
+                src.seek(data_offset + start)
+                blob = src.read(end - start)
+                payloads.append(blob)
+                new_meta = dict(meta)
+                new_meta["data_offsets"] = [running, running + len(blob)]
+                new_header[name] = new_meta
+                running += len(blob)
+
+        new_header_bytes = json.dumps(new_header, separators=(",", ":")).encode("utf-8")
+        with open(scratch, "wb") as out:
+            out.write(struct.pack("<Q", len(new_header_bytes)))
+            out.write(new_header_bytes)
+            for blob in payloads:
+                out.write(blob)
+
+        merged = dict(mx.load(str(scratch)))
+    finally:
+        try:
+            scratch.unlink()
+        except OSError:
+            pass
+
+    merged.update(e8m0_tensors)
+    return merged
 
 
 def load_model(
@@ -497,7 +845,12 @@ def load_model(
     # kept, so an id is not reused by a new array during sanitize.
     sources = {}
     for wf in weight_files:
-        loaded = mx.load(wf)
+        try:
+            loaded = mx.load(wf)
+        except RuntimeError as e:
+            if "F8_E8M0" not in str(e):
+                raise
+            loaded = _load_safetensors_with_e8m0(wf)
         sources.update({id(v): (v, wf, k) for k, v in loaded.items()})
         weights.update(loaded)
 
@@ -524,9 +877,44 @@ def load_model(
         if "quantization_config" in text_config:
             config["quantization_config"] = text_config["quantization_config"]
 
+    if "quantization_config" not in config:
+        # NVIDIA ModelOpt exports keep their quantization metadata in a separate
+        # file rather than in config.json.
+        hf_quant_config = model_path / "hf_quant_config.json"
+        if hf_quant_config.exists():
+            with open(hf_quant_config, "r") as fid:
+                config["quantization_config"] = {
+                    "quant_method": "modelopt",
+                    **json.load(fid),
+                }
+
     model_args = model_args_class.from_dict(config)
 
     model = model_class(model_args)
+
+    # Transform compressed-tensors weights into MLX-native form before sanitize() so that
+    # per-expert (MoE) tensors are renamed to .weight/.scales(/.biases) and then stacked
+    # correctly. Skip if a model already remapped them itself (no .weight_packed left).
+    if (
+        (qc := config.get("quantization_config"))
+        and isinstance(qc, dict)
+        and qc.get("quant_method") == "compressed-tensors"
+        and any(k.endswith(".weight_packed") for k in weights)
+    ):
+        ct_format = qc.get("format")
+        quantization = None
+        if ct_format == "nvfp4-pack-quantized":
+            weights = _transform_compressed_tensors_nvfp4_weights(weights, qc)
+            quantization = {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+        elif ct_format == "pack-quantized":
+            weights, quantization = _transform_compressed_tensors_int4_weights(
+                weights, qc
+            )
+        # Other formats (e.g. mxfp4-pack-quantized) stay with the model's own
+        # sanitize() and _compressed_tensors_quantization below.
+        if quantization is not None:
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
 
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
@@ -537,15 +925,29 @@ def load_model(
         config["zero_centered_norms"] = False
 
     def _quantize(quantization):
+        # The per-module overrides share a dict with the top-level default.
+        overrides = set(config["quantization"]) - {"bits", "group_size", "mode"}
+        applied = set()
+
         def class_predicate(p, m):
             # Handle custom per layer quantizations
             if p in config["quantization"]:
+                applied.add(p)
                 return _layer_quantization(p, config["quantization"][p])
             if not hasattr(m, "to_quantized"):
                 return False
             if f"{p}.scales" not in weights:
                 return False
-            return _shape_quantization(m, weights, p, quantization)
+            params = _shape_quantization(m, weights, p, quantization)
+            if f"{p}.global_scale" in weights and _takes_global_scale(m):
+                if params is True:
+                    params = {
+                        k: quantization[k]
+                        for k in ("group_size", "bits", "mode")
+                        if k in quantization
+                    }
+                params = dict(params, global_scale=True)
+            return params
 
         nn.quantize(
             model,
@@ -554,6 +956,21 @@ def load_model(
             mode=quantization.get("mode", "affine"),
             class_predicate=class_predicate,
         )
+
+        if overrides and not applied:
+            # A map that names no module is never intended, and a sanitize()
+            # rename is the usual cause. A warning, not an error: the bits and
+            # group size are also read from each weight's shape
+            # (_shape_quantization), so such a model usually still loads right.
+            logging.warning(
+                f"None of the {len(overrides)} per-module entries in "
+                f"config['quantization'] name a module of the model at "
+                f"{model_path}. The map is probably keyed with the checkpoint "
+                "weight names, so the overrides are dropped and the top-level "
+                f"group_size={quantization['group_size']} bits="
+                f"{quantization['bits']} applies to every layer instead. "
+                f"First unmatched key: {sorted(overrides)[0]!r}."
+            )
 
     if (quantization := config.get("quantization", None)) is not None:
         _quantize(quantization)
@@ -565,13 +982,36 @@ def load_model(
             from .models.bitlinear_layers import bitnet_quantize
 
             model = bitnet_quantize(model, quantization_config)
-        elif quant_method == "mxfp4":
+        elif (
+            quant_method == "mxfp4" or quantization_config.get("store_dtype") == "mxfp4"
+        ):
             quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif quant_method == "mxfp8":
+            quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif (
+            quant_method == "fp8"
+            and quantization_config.get("scale_fmt") == "ue8m0"
+            and list(quantization_config.get("weight_block_size", ())) == [32, 32]
+        ):
+            # Power-of-two scales over 32x32 blocks are mxfp8, so the weights
+            # stay packed. Other fp8 checkpoints dequantize in their sanitize.
+            quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
             config["quantization"] = quantization
             config["quantization_config"] = quantization
             _quantize(quantization)
         elif quant_method == "compressed-tensors":
             quantization = _compressed_tensors_quantization(quantization_config)
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif quant_method == "modelopt":
+            quantization = _modelopt_quantization(quantization_config)
             config["quantization"] = quantization
             config["quantization_config"] = quantization
             _quantize(quantization)
@@ -615,6 +1055,15 @@ def load_model(
     model.eval()
     model.load_weights(list(weights.items()), strict=strict)
 
+    # Routed experts read from disk as they're needed, before anything is
+    # evaluated: their stacked arrays are never loaded.
+    # Only when asked for at load, never from a checkpoint's config.
+    share = (model_config or {}).get("experts_on_disk")
+    if share is not None:
+        from .expert_offload import offload_experts
+
+        offload_experts(model, str(model_path), float(share))
+
     if not lazy:
         # Towers for images or audio load from the files on first use.
         skip = set()
@@ -631,6 +1080,10 @@ def load_model(
             )
         else:
             mx.eval(model.parameters())
+
+    from .models.qgemm import qgemm_quantize
+
+    model = qgemm_quantize(model)
 
     return model, config
 
@@ -662,7 +1115,18 @@ def load_tokenizer(model_path, tokenizer_config_extra=None, eos_token_ids=None):
         model_path,
         tokenizer_config_extra,
         eos_token_ids=eos_token_ids,
+        defaults=_tokenizer_defaults(model_path),
     )
+
+
+def _tokenizer_defaults(model_path: Path) -> Optional[Dict[str, Any]]:
+    """The TOKENIZER_DEFAULTS of the model module, if any."""
+    try:
+        model_class, _ = _get_classes(load_config(model_path))
+    except (FileNotFoundError, KeyError, ValueError):
+        return None
+    module = importlib.import_module(model_class.__module__)
+    return getattr(module, "TOKENIZER_DEFAULTS", None)
 
 
 def load(
@@ -707,6 +1171,11 @@ def load(
     """
     model_path = _download(path_or_hf_repo, revision=revision)
 
+    if (
+        adapter_path is not None
+        and (model_config or {}).get("experts_on_disk") is not None
+    ):
+        raise ValueError("Experts on disk can't be used with adapters.")
     model, config = load_model(
         model_path,
         lazy,
@@ -778,19 +1247,35 @@ def sharded_load(
 
     # If pipelining then figure out which files we need for the local shard
     if pipeline_group is not None:
+        num_layers = len(model.model.layers)
         model.model.pipeline(pipeline_group)
+        start, end = model.model.start_idx, model.model.end_idx
 
         # Figure out which files we need for the local shard
         with open(model_path / "model.safetensors.index.json", "r") as fid:
             weight_index = json.load(fid)["weight_map"]
 
+        # Match weights by layer number, since sanitize can rename them.
+        ckpt_layers = set()
         local_files = set()
-        for k, _ in tree_flatten(model.parameters()):
-            if weight_index.get(k, None) is None:
-                raise ValueError(
-                    "Pipeline loading is only supported for MLX converted models."
-                )
-            local_files.add(weight_index[k])
+        for k, f in weight_index.items():
+            m = re.search(r"(?:^|\.)layers\.(\d+)\.", k)
+            if m is None:
+                # Every stage keeps the embeddings, the final norm and the head.
+                local_files.add(f)
+            else:
+                layer = int(m.group(1))
+                ckpt_layers.add(layer)
+                if start <= layer < end:
+                    local_files.add(f)
+
+        # Layers past the last model layer are MTP layers, which sanitize drops.
+        missing = set(range(num_layers)) - ckpt_layers
+        if missing:
+            raise ValueError(
+                f"The checkpoint has no weights for layers {sorted(missing)}. "
+                "Convert the model with mlx_lm.convert first."
+            )
 
         # Download weights for local shard
         _download(repo, allow_patterns=local_files)
@@ -1002,12 +1487,19 @@ def save_model(
         )
 
 
+def _takes_global_scale(module: nn.Module) -> bool:
+    """Only some layers hold an nvfp4 tensor scale."""
+    params = inspect.signature(module.to_quantized).parameters
+    return "global_scale" in params
+
+
 def quantize_model(
     model: nn.Module,
     config: dict,
     group_size: Optional[int],
     bits: Optional[int],
     mode: str = "affine",
+    global_scale: bool = False,
     quant_predicate: Optional[Callable[[str, nn.Module], Union[bool, dict]]] = None,
 ) -> Tuple[nn.Module, dict]:
     """
@@ -1019,6 +1511,8 @@ def quantize_model(
         group_size (Optional[int]): Group size for quantization.
         bits (Optional[int]): Bits per weight for quantization.
         mode (str): The quantization mode.
+        global_scale (bool): Use one ``nvfp4`` tensor scale per expert on the
+          switch layers. Only these layers support it for now.
         quant_predicate (Callable): A callable that decides how to quantize
           each layer based on the path. Accepts the layer `path` and the
           `module`. Returns either a bool to signify quantize/no quantize or
@@ -1049,7 +1543,7 @@ def quantize_model(
         fine_grained_config = True
     else:
         fine_grained_config = False
-        quantized_config["quantization"] = quant_params
+        quantized_config["quantization"] = dict(quant_params)
 
     def wrapped_predicate(path, module):
         if not hasattr(module, "to_quantized"):
@@ -1059,6 +1553,12 @@ def quantize_model(
         bool_or_params = True
         if quant_predicate is not None:
             bool_or_params = quant_predicate(path, module)
+        # The scale is a parameter of the layer, so the config must record it
+        # for the loader to rebuild the same shapes.
+        if global_scale and bool_or_params and _takes_global_scale(module):
+            if not isinstance(bool_or_params, dict):
+                bool_or_params = dict(quant_params)
+            bool_or_params["global_scale"] = True
         if isinstance(bool_or_params, dict):
             quantized_config["quantization"][path] = bool_or_params
         elif fine_grained_config and bool_or_params:
@@ -1091,7 +1591,11 @@ def dequantize_model(model: nn.Module) -> nn.Module:
     Returns:
         nn.Module: The model with dequantized layers.
     """
-    from .models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+    from .models.switch_layers import (
+        QuantizedSwitchLinear,
+        SwitchLinear,
+        dequantize_experts,
+    )
 
     dequantize_layers = []
     for name, module in model.named_modules():
@@ -1107,14 +1611,17 @@ def dequantize_model(model: nn.Module) -> nn.Module:
             cls = SwitchLinear
         else:
             continue
-        weight = mx.dequantize(
-            module.weight,
-            module.scales,
-            module.biases,
-            module.group_size,
-            module.bits,
-            module.mode,
-        )
+        if isinstance(module, QuantizedSwitchLinear):
+            weight = dequantize_experts(module)
+        else:
+            weight = mx.dequantize(
+                module.weight,
+                module.scales,
+                module.biases,
+                module.group_size,
+                module.bits,
+                module.mode,
+            )
         args = weight.shape[::-1]
         m = cls(*args, **kwargs)
         if bias:
@@ -1151,6 +1658,11 @@ def save_config(
         "qwen3_5_moe",
         "lfm2_vl",
         "lfm2-vl",
+        "muse_spark",
+        "inkling2",
+        "inkling2_loop",
+        "qwen4_moe",
+        "qwen4_exp",
     ):
         config.pop("vision_config", None)
     if "quantization" in config:
@@ -1161,7 +1673,7 @@ def save_config(
 
     # write the updated config to the config_path (if provided)
     with open(config_path, "w") as fid:
-        json.dump(config, fid, indent=4)
+        json.dump(_encode_tagged_floats(config), fid, indent=4)
 
 
 def save(

@@ -1,16 +1,18 @@
 # Copyright © 2023 Apple Inc.
 
 import argparse
-from collections import deque
 import gc
+import ipaddress
 import json
 import logging
 import pickle
 import platform
 import socket
 import time
+import types
 import uuid
 import warnings
+from collections import deque
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,19 +33,20 @@ from urllib.parse import unquote
 
 import mlx.core as mx
 from huggingface_hub import scan_cache_dir
+from huggingface_hub.errors import CacheNotFound
 
-from . import anthropic_api
+from . import anthropic_api, responses_api
 from ._version import __version__
 from .generate import (
+    DEFAULT_PREFILL_SCORE_BYTES,
     DEFAULT_QUANTIZED_KV_START,
+    MIN_PREFILL_STEP,
     BatchGenerator,
+    PrefillBudget,
     TextStateMachine,
     _model_supports_nemotron_h_mtp,
     _mtp_language_model,
     kv_cache_quantized,
-    DEFAULT_PREFILL_SCORE_BYTES,
-    MIN_PREFILL_STEP,
-    PrefillBudget,
     make_prefill_step,
     make_stop_sequences,
     make_text_state_machine,
@@ -51,6 +54,7 @@ from .generate import (
     stream_generate,
     wired_limit,
 )
+from .harmony import has_harmony_format, parse_harmony_response
 from .models.cache import (
     LRUPromptCache,
     can_trim_prompt_cache,
@@ -107,10 +111,10 @@ def _fraction(value):
     except ValueError:
         x = None
     if x is None or not 0 < x <= 1:
-        raise argparse.ArgumentTypeError(
-            f"must be a number in (0, 1], got {value!r}"
-        )
+        raise argparse.ArgumentTypeError(f"must be a number in (0, 1], got {value!r}")
     return x
+
+
 from .multimodal import extract_media, load_image_inputs
 from .multimodal import vision_spans as multimodal_vision_spans
 from .sample_utils import greedy_sampler, make_logits_processors, make_sampler
@@ -120,6 +124,9 @@ from .utils import (
     maybe_set_recommended_wired_limit,
     sharded_load,
 )
+
+# The largest request body read (images come base64-encoded in it).
+MAX_BODY_BYTES = 512 * 1024 * 1024
 
 
 def _is_metal_oom(e):
@@ -153,6 +160,10 @@ class ToolCallFormatter:
         self._tool_parser = tool_parser
         self._tools = tools
         self._streaming = streaming
+        # Tool text the parser rejected: folded back into the content, so
+        # what the model wrote never vanishes (fold_unparsed).
+        self.unparsed: List[str] = []
+        self.made_valid_call = False
 
     def _format(self, tc):
         tc_id = tc.pop("id", None) or str(uuid.uuid4())
@@ -178,16 +189,32 @@ class ToolCallFormatter:
             except (ValueError, json.JSONDecodeError) as e:
                 # What the model wrote, so the log says why (another
                 # format, a cut-off call): its start and end, one line.
-                snippet = tool_text if len(tool_text) <= 300 else tool_text[:200] + " … " + tool_text[-100:]
+                snippet = (
+                    tool_text
+                    if len(tool_text) <= 300
+                    else tool_text[:200] + " … " + tool_text[-100:]
+                )
                 logging.warning(
                     f"Failed to parse tool call ({type(e).__name__}: {e}); the model wrote: "
                     f"{json.dumps(snippet, ensure_ascii=False)}"
                 )
+                self.unparsed.append(tool_text)
                 continue
             if not isinstance(parsed, list):
                 parsed = [parsed]
             result.extend(self._format(tc) for tc in parsed)
+            self.made_valid_call = True
         return result
+
+    def fold_unparsed(self, text, finish_reason):
+        """The content with the rejected tool text appended, and a
+        finish reason that says "tool_calls" only if a call parsed."""
+        if self.unparsed:
+            text = text + "".join(self.unparsed)
+            self.unparsed = []
+        if finish_reason == "tool_calls" and not self.made_valid_call:
+            finish_reason = "stop"
+        return text, finish_reason
 
 
 def convert_chat(messages: List[dict], role_mapping: Optional[dict] = None):
@@ -254,7 +281,8 @@ def process_message_content(messages):
             for tool_call in tool_calls:
                 if func := tool_call.get("function"):
                     if args := func.get("arguments"):
-                        func["arguments"] = json.loads(args)
+                        if isinstance(args, str):
+                            func["arguments"] = json.loads(args)
 
 
 @dataclass
@@ -262,6 +290,8 @@ class ModelDescription:
     model: str
     draft: str
     adapter: str
+    # Looped models (Dory): the request's loop count; None keeps the default.
+    loops: Optional[int] = None
 
 
 @dataclass
@@ -283,6 +313,8 @@ class LogitsProcessorArguments:
     presence_context_size: int
     frequency_penalty: float
     frequency_context_size: int
+    # llama.cpp's: the EOS tokens blocked, generation runs to max_tokens.
+    ignore_eos: bool = False
 
 
 @dataclass
@@ -332,6 +364,19 @@ class CompletionRequest:
 # Put before the model's close of its reasoning when its thinking budget
 # is spent: a thought cut off mid-sentence otherwise reads on into the answer.
 THINKING_BUDGET_NOTE = "\n\nI have to answer now.\n"
+
+
+def _client_suffix(name):
+    """ " client=<name>" for the stats line when a proxy (LLMTray) named the
+    client: letters, digits, spaces and ._- only, at most 40 characters,
+    last on the line (the name may have spaces)."""
+    if not name:
+        return ""
+    clean = "".join(
+        c for c in str(name) if c.isascii() and (c.isalnum() or c in " ._-")
+    )
+    clean = clean.strip()[:40].strip()
+    return f" client={clean}" if clean else ""
 
 
 def _now() -> float:
@@ -392,7 +437,7 @@ class GenerationContext:
 class Response:
     text: str
     token: int
-    logprob: float
+    logprob: Optional[float]
     finish_reason: Optional[str]
     top_tokens: Tuple[Dict[str, Any]]
     # Drafted (speculative decoding) and accepted, not sampled one by one.
@@ -454,6 +499,7 @@ class ModelProvider:
         self.supports_mtp = False
         self.head_mtp = False
         self.image_inputs = None
+        self.default_loops = None
 
         group = mx.distributed.init()
         self.pipeline_group = group if group.size() > 1 and cli_args.pipeline else None
@@ -473,7 +519,7 @@ class ModelProvider:
         self._draft_model_map["default_model"] = self.cli_args.draft_model
         # getattr: a ModelProvider built from another parser's Namespace
         # (tests, embedders) has no model_alias.
-        for _alias in (getattr(self.cli_args, "model_alias", None) or []):
+        for _alias in getattr(self.cli_args, "model_alias", None) or []:
             self._model_map[_alias] = self.cli_args.model
             self._adapter_map[_alias] = self.cli_args.adapter_path
             self._draft_model_map[_alias] = self.cli_args.draft_model
@@ -494,6 +540,11 @@ class ModelProvider:
         self.image_inputs = None
 
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
+        if (
+            self.is_distributed
+            and getattr(self.cli_args, "experts_on_disk", None) is not None
+        ):
+            raise ValueError("Experts on disk is not supported in distributed mode")
         if self.is_distributed and (
             adapter_path is not None or draft_model_path is not None
         ):
@@ -527,6 +578,8 @@ class ModelProvider:
                         self.cli_args, "mmap_lookup_tables", False
                     ),
                     "lazy_towers": getattr(self.cli_args, "lazy_towers", False),
+                    "experts_on_disk": getattr(self.cli_args, "experts_on_disk", None),
+                    **looped_model_config(self.cli_args),
                 },
                 trust_remote_code=self.cli_args.trust_remote_code,
             )
@@ -566,7 +619,7 @@ class ModelProvider:
         supports_mtp = head_mtp or _model_supports_nemotron_h_mtp(model)
 
         # Update the member variables
-        self.model_key = (model_path, adapter_path, draft_model_path)
+        self._set_model_key((model_path, adapter_path, draft_model_path), model)
         self.model = model
         self.tokenizer = tokenizer
         self.draft_model = draft_model
@@ -579,20 +632,40 @@ class ModelProvider:
         # here, not on the first image request.
         self.image_inputs = load_image_inputs(model, model_path)
 
+    def _set_model_key(self, key, model):
+        # A looped model's key ends with its loop count (load(loops=...)).
+        self.default_loops = _recurrent_loops(model)
+        if self.default_loops is not None:
+            key += (self.default_loops,)
+        self.model_key = key
+
     def load_default(self):
         if self._model_map["default_model"] is not None:
             self.load("default_model", None, "default_model")
 
-    def load(self, model_path, adapter_path=None, draft_model_path=None):
+    def load(self, model_path, adapter_path=None, draft_model_path=None, loops=None):
         adapter_path = self._adapter_map.get(model_path, adapter_path)
         model_path = self._model_map.get(model_path, model_path)
         draft_model_path = self._draft_model_map.get(draft_model_path, draft_model_path)
 
         model_key = (model_path, adapter_path, draft_model_path)
-        if self.model_key != model_key:
+        if self.model_key is None or self.model_key[:3] != model_key:
             self._load(*model_key)
+        if self.default_loops is not None:
+            # Same weights, another loop count: its own prompt cache entries.
+            n = loops or self.default_loops
+            if self.model_key[3] != n:
+                self.model.set_recurrent_loops(n)
+                self.model_key = model_key + (n,)
 
         return self.model, self.tokenizer
+
+
+def _recurrent_loops(model):
+    """A looped model's loop count, or None for other models."""
+    if not hasattr(model, "set_recurrent_loops"):
+        return None
+    return model.args.n_recurrent_loops
 
 
 def _make_sampler(args, tokenizer):
@@ -607,9 +680,34 @@ def _make_sampler(args, tokenizer):
     )
 
 
-def _make_logits_processors(args):
+def _max_model_len(config):
+    """The context length in the model config, or None."""
+    keys = [
+        "max_position_embeddings",
+        "max_seq_len",
+        "max_sequence_length",
+        "seq_length",
+        "n_positions",
+    ]
+    lengths = [
+        c[k]
+        for c in (config, config.get("text_config") or {})
+        for k in keys
+        if isinstance(c.get(k), int)
+    ]
+    return min(lengths, default=None)
+
+
+def _make_logits_processors(args, tokenizer=None):
+    logit_bias = args.logits.logit_bias
+    if getattr(args.logits, "ignore_eos", False):
+        # Blocks the EOS tokens the way llama.cpp does. Without the tokenizer
+        # (a check only), any non-empty bias says there are processors.
+        eos = getattr(tokenizer, "eos_token_ids", None) or [-1]
+        logit_bias = dict(logit_bias or {})
+        logit_bias.update({t: float("-inf") for t in eos if t >= 0} or {0: 0.0})
     return make_logits_processors(
-        args.logits.logit_bias,
+        logit_bias,
         args.logits.repetition_penalty,
         args.logits.repetition_context_size,
         args.logits.presence_penalty,
@@ -643,6 +741,9 @@ class ResponseGenerator:
         self._state_machine_cache = {}
 
         self._time_budget = TimeBudget()
+        # For the stall check: requests in work, and when work last moved.
+        self._busy = False
+        self._last_progress = time.monotonic()
         self._is_distributed = mx.distributed.init().size() > 1
         self._rank = mx.distributed.init().rank()
         self._stop = False
@@ -669,7 +770,20 @@ class ResponseGenerator:
 
     @property
     def is_healthy(self):
-        return self.generation_available()
+        return self.generation_available() and not self._is_stalled()
+
+    def _touch_progress(self):
+        self._last_progress = time.monotonic()
+
+    def _is_stalled(self):
+        # The generation thread can stay alive while blocked in native code
+        # (a Metal allocation that never returns): no progress while busy.
+        timeout = getattr(self.cli_args, "generation_stall_timeout", 300)
+        return (
+            bool(timeout)
+            and self._busy
+            and time.monotonic() - self._last_progress > timeout
+        )
 
     def _junction_split(self, segments, segment_types, n_cached, n_prompt):
         """Split the segments where the nearest cached prompt diverged from
@@ -704,7 +818,9 @@ class ResponseGenerator:
         --prompt-cache-bytes."""
         total = getattr(self.cli_args, "prompt_cache_bytes", None)
         if total is not None:
-            active = batch_generator.prompt_cache_nbytes
+            # The waiting prompts' KV too: a new prompt's cache holds nothing
+            # yet when it's admitted.
+            active = batch_generator.estimated_prompt_cache_nbytes
             self.prompt_cache.trim_to(n_bytes=total - active)
 
     def _log_cache_reuse(self, n_reused, n_prompt):
@@ -819,7 +935,12 @@ class ResponseGenerator:
                 )
             else:
                 prompt = tokenizer.encode(convert_chat(messages, role_mapping))
-                return prompt, [prompt], ["assistant"], "normal"
+                return (
+                    prompt,
+                    [prompt],
+                    ["assistant"],
+                    getattr(tokenizer, "response_initial_state", None) or "normal",
+                )
         else:
             prompt = tokenizer.encode(request.prompt)
             return prompt, [prompt], ["assistant"], "normal"
@@ -834,6 +955,11 @@ class ResponseGenerator:
             think_end = tokenizer.rfind_think_end(prompt)
             if think_start > think_end:
                 initial_state = "reasoning"
+        # A model with its own answer format starts in its own state (e.g.
+        # Muse Spark: a message header).
+        initial_state = (
+            getattr(tokenizer, "response_initial_state", None) or initial_state
+        )
 
         segments = []
         segment_types = []
@@ -900,7 +1026,10 @@ class ResponseGenerator:
     def _uses_mtp(self, args):
         """Whether stream_generate would serve this request with the
         model's MTP head (the same conditions it checks)."""
-        if not getattr(self.model_provider, "supports_mtp", False) or getattr(self.cli_args, "max_kv_size", None) is not None:
+        if (
+            not getattr(self.model_provider, "supports_mtp", False)
+            or getattr(self.cli_args, "max_kv_size", None) is not None
+        ):
             return False
         if getattr(self.model_provider, "head_mtp", False):
             return args.num_draft_tokens != 0 and not _make_logits_processors(args)
@@ -912,7 +1041,20 @@ class ResponseGenerator:
         (an MTP head or the draft model)."""
         if getattr(request, "images", None) or getattr(request, "audios", None):
             return False
-        return self._uses_mtp(args) or getattr(self.model_provider, "draft_model", None) is not None
+        return (
+            self._uses_mtp(args)
+            or getattr(self.model_provider, "draft_model", None) is not None
+        )
+
+    def _same_model(self, a, b):
+        # The default loop count asked for by number is the same model.
+        default = getattr(self.model_provider, "default_loops", None)
+
+        def key(d):
+            loops = (getattr(d, "loops", None) or default) if default else None
+            return (d.model, d.draft, d.adapter, loops)
+
+        return a is not None and key(a) == key(b)
 
     def _is_batchable(self, args, request=None, alone=True):
         """Whether the request runs in the batch. A speculative one (MTP,
@@ -921,7 +1063,9 @@ class ResponseGenerator:
         or wait."""
         # Image requests need their input embeddings built up front (see
         # _serve_single); BatchGenerator only takes token segments.
-        has_images = bool(getattr(request, "images", None) or getattr(request, "audios", None))
+        has_images = bool(
+            getattr(request, "images", None) or getattr(request, "audios", None)
+        )
         return (
             self.model_provider.is_batchable
             and args.seed is None
@@ -959,13 +1103,17 @@ class ResponseGenerator:
         else:
             # The entry the request's own prefill stored (system / user
             # checkpoints), else from scratch.
-            self.prompt_cache.insert_cache(model_key, tokens[:], cache, cache_type="assistant")
+            self.prompt_cache.insert_cache(
+                model_key, tokens[:], cache, cache_type="assistant"
+            )
             cache, left = self.prompt_cache.fetch_nearest_cache(model_key, tokens[:-1])
             cache = self._main_slots(cache)
             n = len(tokens) - 1 - len(left) if cache is not None else 0
             history, rest = tokens[:n], tokens[n:]
-        stop_sequences, _ = self._make_state_machine(model_key, tokenizer, handoff.args.stop_words)
-        sent = tokens[len(handoff.ctx.prompt):]
+        stop_sequences, _ = self._make_state_machine(
+            model_key, tokenizer, handoff.args.stop_words
+        )
+        sent = tokens[len(handoff.ctx.prompt) :]
         # Its stop sequences go on from what it sent: one split by the move
         # still stops it.
         stop_sequences = _ResumedStopSequences(stop_sequences, sent)
@@ -982,18 +1130,19 @@ class ResponseGenerator:
             caches=[cache],
             all_tokens=[history],
             samplers=[_make_sampler(handoff.args, tokenizer)],
-            logits_processors=[_make_logits_processors(handoff.args)],
+            logits_processors=[_make_logits_processors(handoff.args, tokenizer)],
             stop_sequences=[stop_sequences],
         )
         # For tests: how many moved, and the text the last one had sent.
         self.handoffs = getattr(self, "handoffs", 0) + 1
-        self.last_handoff_sent = tokenizer.decode(tokens[len(handoff.ctx.prompt):])
+        self.last_handoff_sent = tokenizer.decode(tokens[len(handoff.ctx.prompt) :])
         batch_results[uid] = {
             "ctx": handoff.ctx,
             "rqueue": handoff.rqueue,
             "detokenizer": detokenizer,
             "segment_types": [],
             "top_logprobs": handoff.args.top_logprobs,
+            "logprobs": handoff.args.logprobs,
             "handoff": True,
         }
 
@@ -1005,6 +1154,8 @@ class ResponseGenerator:
 
         # Load the default model if it is given
         self.model_provider.load_default()
+        # Clients watching the log tell a failed load from a later failure.
+        logging.info("Model loaded")
 
         current_model = None
         current_tokenizer = None
@@ -1027,255 +1178,323 @@ class ResponseGenerator:
 
         while not self._stop:
             request = None
-            if not drain_batch:
-                timeout = (
-                    None
-                    if (batch_generator is not None and len(batch_results) > 0)
-                    else 0.1
-                )
-                request = get_next_request(timeout=timeout)
+            # Queues of requests taken this round but not in batch_results
+            # yet: a failure must answer them too.
+            taken = []
+            try:
+                if not drain_batch:
+                    timeout = (
+                        None
+                        if (batch_generator is not None and len(batch_results) > 0)
+                        else 0.1
+                    )
+                    request = get_next_request(timeout=timeout)
 
-            # Idle: prefill a finished request's next turn (warm_next_turn).
-            if (
-                request is None
-                and self._warm_jobs
-                and not drain_batch
-                and (batch_generator is None or len(batch_results) == 0)
-            ):
-                self._warm_next(self._warm_jobs.popleft(), generation_stream)
-                continue
-
-            # We got a request
-            if request is not None:
-                rqueue, request, args = request
-
-                # Can it be added to the current batch? A speculative one
-                # alone (the batch empty, nobody waiting) doesn't join: the
-                # batch drains and it runs on its own.
-                alone = len(batch_results) == 0 and not unprocessed_requests and not self._others_waiting()
+                # Idle: prefill a finished request's next turn (warm_next_turn).
                 if (
-                    batch_generator is not None
-                    and current_model == args.model
-                    and self._is_batchable(args, request, alone=alone)
+                    request is None
+                    and self._warm_jobs
+                    and not drain_batch
+                    and (batch_generator is None or len(batch_results) == 0)
                 ):
-                    try:
-                        prompt, segments, segment_types, initial_state = self._tokenize(
-                            current_tokenizer, request, args
-                        )
-                    except Exception as e:
-                        rqueue.put(e)
-                        continue
-
-                    stop_sequences, text_sm = self._make_state_machine(
-                        self.model_provider.model_key,
-                        current_tokenizer,
-                        args.stop_words,
-                    )
-
-                    self._log_cache_stats()
-                    cache, rest = self.prompt_cache.fetch_nearest_cache(
-                        current_model_key, prompt
-                    )
-                    # Stored by a speculative single request: without the
-                    # draft model's slots.
-                    cache = self._main_slots(cache)
-                    prompt_cache_count = len(prompt) - len(rest)
-                    self._log_cache_reuse(prompt_cache_count, len(prompt))
-                    segments, segment_types = self._junction_split(
-                        segments, segment_types, prompt_cache_count, len(prompt)
-                    )
-                    N = prompt_cache_count
-                    while N > 0:
-                        if N >= len(segments[0]):
-                            N -= len(segments.pop(0))
-                            segment_types.pop(0)
-                        else:
-                            segments[0] = segments[0][N:]
-                            break
-
-                    ctx = GenerationContext(
-                        has_tool_calling=current_tokenizer.has_tool_calling,
-                        has_thinking=current_tokenizer.has_thinking,
-                        tool_parser=current_tokenizer.tool_parser,
-                        text_sm=text_sm,
-                        initial_state=initial_state,
-                        prompt=prompt,
-                        prompt_cache_count=prompt_cache_count,
-                        model_key=self.model_provider.model_key,
-                    )
-                    rqueue.put(ctx)
-
-                    (uid,) = batch_generator.insert_segments(
-                        segments=[segments],
-                        max_tokens=[args.max_tokens],
-                        caches=[cache],
-                        all_tokens=[prompt[:prompt_cache_count]],
-                        samplers=[_make_sampler(args, current_tokenizer)],
-                        logits_processors=[_make_logits_processors(args)],
-                        stop_sequences=[stop_sequences],
-                    )
-                    batch_results[uid] = {
-                        "ctx": ctx,
-                        "rqueue": rqueue,
-                        "detokenizer": current_tokenizer.detokenizer,
-                        "segment_types": segment_types[::-1],
-                        "top_logprobs": args.top_logprobs,
-                    }
-                    # just making sure we don't leave a reference around
-                    del cache
-
-                    self._trim_to_cap(batch_generator)
+                    self._warm_next(self._warm_jobs.popleft(), generation_stream)
                     continue
 
-                # No batch generator. Load the model and if it's not
-                # batchable serve sequential, o/w make a batch generaotr and
-                # serve batched
-                elif batch_generator is None:
-                    try:
-                        model, tokenizer = self.model_provider.load(
-                            args.model.model, args.model.adapter, args.model.draft
-                        )
-                    except Exception as e:
-                        rqueue.put(e)
-                        continue
+                # We got a request
+                if request is not None:
+                    rqueue, request, args = request
+                    taken.append(rqueue)
 
-                    alone = not unprocessed_requests and not self._others_waiting()
-                    handoff = None
-                    if not self._is_batchable(args, request, alone=alone):
-                        handoff = self._serve_single((rqueue, request, args), generation_stream)
-                        if handoff is None:
+                    # Can it be added to the current batch? A speculative one
+                    # alone (the batch empty, nobody waiting) doesn't join: the
+                    # batch drains and it runs on its own.
+                    alone = (
+                        len(batch_results) == 0
+                        and not unprocessed_requests
+                        and not self._others_waiting()
+                    )
+                    if (
+                        batch_generator is not None
+                        and self._same_model(current_model, args.model)
+                        and self._is_batchable(args, request, alone=alone)
+                    ):
+                        try:
+                            prompt, segments, segment_types, initial_state = (
+                                self._tokenize(current_tokenizer, request, args)
+                            )
+                        except Exception as e:
+                            rqueue.put(e)
                             continue
 
-                    current_model = args.model
-                    current_tokenizer = tokenizer
-                    current_model_key = self.model_provider.model_key
-                    batch_results = {}
-                    batch_generator = BatchGenerator(
-                        model,
-                        completion_batch_size=self.cli_args.decode_concurrency,
-                        prefill_batch_size=self.cli_args.prompt_concurrency,
-                        prefill_step_size=self.cli_args.prefill_step_size,
-                        stream=generation_stream,
-                        # The batch quantizes its KV cache as the unbatched
-                        # path does (from the first token).
-                        kv_bits=self.cli_args.kv_bits,
-                        kv_group_size=self.cli_args.kv_group_size,
-                    )
-                    if handoff is not None:
-                        # The speculative request goes on in the batch; the
-                        # one waiting joins it next. Its own cache isn't
-                        # kept past this (the batch has what it needs).
-                        self._insert_handoff(batch_generator, batch_results, handoff, tokenizer)
-                        handoff = None
-                    else:
-                        unprocessed_requests.append((rqueue, request, args))
-                    continue
-
-                # We have a batch but this request cannot be added to the
-                # batch so drain it to process the request.
-                else:
-                    drain_batch = True
-                    unprocessed_requests.append((rqueue, request, args))
-                    continue
-
-            # No request so serve from the current batch
-            elif batch_generator is not None:
-                if len(batch_results) == 0:
-                    if drain_batch:
-                        current_model = None
-                        current_tokenizer = None
-                        current_model_key = None
-                        batch_generator.close()
-                        batch_generator = None
-                        drain_batch = False
-                    continue
-
-                uids_to_remove = []
-                for _ in self._time_budget:
-                    prompt_responses, gen_responses = batch_generator.next()
-                    if not prompt_responses and not gen_responses:
-                        break
-
-                    # Progress report for prompt processing
-                    for r in prompt_responses:
-                        result = batch_results[r.uid]
-                        # A handed-off request is past its prompt: its
-                        # catching up isn't prompt progress to its client.
-                        if not result.get("handoff"):
-                            result["rqueue"].put(r.progress)
-                        if result["ctx"]._should_stop:
-                            uids_to_remove.append(r.uid)
-
-                    # Save the caches at end of segments
-                    eos_ids = [
-                        r.uid
-                        for r in prompt_responses
-                        if r.end_of_segment
-                        and not r.end_of_prompt
-                        and batch_results[r.uid]["segment_types"]
-                    ]
-                    caches = batch_generator.extract_cache(eos_ids)
-                    for uid, (cache, cache_key) in caches.items():
-                        self.prompt_cache.insert_cache(
+                        stop_sequences, text_sm = self._make_state_machine(
                             self.model_provider.model_key,
-                            cache_key[:],
-                            cache,
-                            cache_type=batch_results[uid]["segment_types"].pop(),
+                            current_tokenizer,
+                            args.stop_words,
                         )
-                    if caches:
+
+                        self._log_cache_stats()
+                        cache, rest = self.prompt_cache.fetch_nearest_cache(
+                            current_model_key, prompt
+                        )
+                        # Stored by a speculative single request: without the
+                        # draft model's slots.
+                        cache = self._main_slots(cache)
+                        prompt_cache_count = len(prompt) - len(rest)
+                        self._log_cache_reuse(prompt_cache_count, len(prompt))
+                        segments, segment_types = self._junction_split(
+                            segments, segment_types, prompt_cache_count, len(prompt)
+                        )
+                        N = prompt_cache_count
+                        while N > 0:
+                            if N >= len(segments[0]):
+                                N -= len(segments.pop(0))
+                                segment_types.pop(0)
+                            else:
+                                segments[0] = segments[0][N:]
+                                break
+
+                        ctx = GenerationContext(
+                            has_tool_calling=current_tokenizer.has_tool_calling,
+                            has_thinking=current_tokenizer.has_thinking,
+                            tool_parser=current_tokenizer.tool_parser,
+                            text_sm=text_sm,
+                            initial_state=initial_state,
+                            prompt=prompt,
+                            prompt_cache_count=prompt_cache_count,
+                            model_key=self.model_provider.model_key,
+                        )
+                        rqueue.put(ctx)
+
+                        (uid,) = batch_generator.insert_segments(
+                            segments=[segments],
+                            max_tokens=[args.max_tokens],
+                            caches=[cache],
+                            all_tokens=[prompt[:prompt_cache_count]],
+                            samplers=[_make_sampler(args, current_tokenizer)],
+                            logits_processors=[
+                                _make_logits_processors(args, current_tokenizer)
+                            ],
+                            stop_sequences=[stop_sequences],
+                        )
+                        batch_results[uid] = {
+                            "ctx": ctx,
+                            "rqueue": rqueue,
+                            "detokenizer": current_tokenizer.detokenizer,
+                            "segment_types": segment_types[::-1],
+                            "top_logprobs": args.top_logprobs,
+                            "logprobs": args.logprobs,
+                        }
+                        # just making sure we don't leave a reference around
+                        del cache
+
                         self._trim_to_cap(batch_generator)
-                    del caches
+                        continue
 
-                    for r in gen_responses:
-                        result = batch_results[r.uid]
-
-                        # Don't decode the final stop token
-                        if r.finish_reason == "stop":
-                            result["detokenizer"].finalize()
-                            text = result["detokenizer"].last_segment
-                        elif r.finish_reason == "length":
-                            result["detokenizer"].add_token(r.token)
-                            result["detokenizer"].finalize()
-                            text = result["detokenizer"].last_segment
-                        else:
-                            result["detokenizer"].add_token(r.token)
-                            text = result["detokenizer"].last_segment
-
-                        result["rqueue"].put(
-                            Response(
-                                text,
-                                r.token,
-                                r.logprobs[r.token].item(),
-                                r.finish_reason,
-                                _format_top_logprobs(
-                                    r.logprobs,
-                                    result["top_logprobs"],
-                                    current_tokenizer,
-                                ),
+                    # No batch generator. Load the model and if it's not
+                    # batchable serve sequential, o/w make a batch generaotr and
+                    # serve batched
+                    elif batch_generator is None:
+                        try:
+                            loops = getattr(args.model, "loops", None)
+                            model, tokenizer = self.model_provider.load(
+                                args.model.model,
+                                args.model.adapter,
+                                args.model.draft,
+                                **({"loops": loops} if loops else {}),
                             )
+                        except Exception as e:
+                            rqueue.put(e)
+                            continue
+
+                        alone = not unprocessed_requests and not self._others_waiting()
+                        handoff = None
+                        if not self._is_batchable(args, request, alone=alone):
+                            handoff = self._serve_single(
+                                (rqueue, request, args), generation_stream
+                            )
+                            if handoff is None:
+                                continue
+
+                        current_model = args.model
+                        current_tokenizer = tokenizer
+                        current_model_key = self.model_provider.model_key
+                        batch_results = {}
+                        batch_generator = BatchGenerator(
+                            model,
+                            completion_batch_size=self.cli_args.decode_concurrency,
+                            prefill_batch_size=self.cli_args.prompt_concurrency,
+                            prefill_step_size=self.cli_args.prefill_step_size,
+                            stream=generation_stream,
+                            # The batch quantizes its KV cache as the unbatched
+                            # path does (from the first token).
+                            kv_bits=self.cli_args.kv_bits,
+                            kv_group_size=self.cli_args.kv_group_size,
                         )
-
-                        if r.finish_reason is not None:
-                            result["rqueue"].put(None)
-                            self.prompt_cache.insert_cache(
-                                current_model_key,
-                                r.all_tokens[:],
-                                r.prompt_cache,
-                                cache_type="assistant",
+                        if handoff is not None:
+                            # The speculative request goes on in the batch; the
+                            # one waiting joins it next. Its own cache isn't
+                            # kept past this (the batch has what it needs).
+                            taken.append(handoff.rqueue)
+                            self._insert_handoff(
+                                batch_generator, batch_results, handoff, tokenizer
                             )
+                            handoff = None
+                        else:
+                            unprocessed_requests.append((rqueue, request, args))
+                        continue
+
+                    # We have a batch but this request cannot be added to the
+                    # batch so drain it to process the request.
+                    else:
+                        drain_batch = True
+                        unprocessed_requests.append((rqueue, request, args))
+                        continue
+
+                # No request so serve from the current batch
+                elif batch_generator is not None:
+                    if len(batch_results) == 0:
+                        self._busy = False
+                        if drain_batch:
+                            current_model = None
+                            current_tokenizer = None
+                            current_model_key = None
+                            batch_generator.close()
+                            batch_generator = None
+                            drain_batch = False
+                        continue
+
+                    uids_to_remove = []
+                    if not self._busy:
+                        self._busy = True
+                        self._touch_progress()
+                    for _ in self._time_budget:
+                        prompt_responses, gen_responses = batch_generator.next()
+                        self._touch_progress()
+                        if not prompt_responses and not gen_responses:
+                            break
+
+                        # Progress report for prompt processing
+                        for r in prompt_responses:
+                            result = batch_results[r.uid]
+                            # A handed-off request is past its prompt: its
+                            # catching up isn't prompt progress to its client.
+                            if not result.get("handoff"):
+                                result["rqueue"].put(r.progress)
+                            if result["ctx"]._should_stop:
+                                uids_to_remove.append(r.uid)
+
+                        # Save the caches at end of segments
+                        eos_ids = [
+                            r.uid
+                            for r in prompt_responses
+                            if r.end_of_segment
+                            and not r.end_of_prompt
+                            and batch_results[r.uid]["segment_types"]
+                        ]
+                        caches = batch_generator.extract_cache(eos_ids)
+                        for uid, (cache, cache_key) in caches.items():
+                            self.prompt_cache.insert_cache(
+                                self.model_provider.model_key,
+                                cache_key[:],
+                                cache,
+                                cache_type=batch_results[uid]["segment_types"].pop(),
+                            )
+                        if caches:
                             self._trim_to_cap(batch_generator)
-                            del batch_results[r.uid]
+                        del caches
 
-                        if result["ctx"]._should_stop:
-                            uids_to_remove.append(r.uid)
+                        for r in gen_responses:
+                            result = batch_results[r.uid]
 
-                uids_to_remove = self._share_object(uids_to_remove)
-                if uids_to_remove:
-                    batch_generator.remove(uids_to_remove)
-                    for uid in uids_to_remove:
-                        # It may have already been removed during
-                        # generation
-                        batch_results.pop(uid, None)
+                            # Don't decode the final stop token
+                            if r.finish_reason == "stop":
+                                result["detokenizer"].finalize()
+                                text = result["detokenizer"].last_segment
+                            elif r.finish_reason == "length":
+                                result["detokenizer"].add_token(r.token)
+                                result["detokenizer"].finalize()
+                                text = result["detokenizer"].last_segment
+                            else:
+                                result["detokenizer"].add_token(r.token)
+                                text = result["detokenizer"].last_segment
+
+                            result["rqueue"].put(
+                                Response(
+                                    text,
+                                    r.token,
+                                    # .item() waits for the next step: only read when asked.
+                                    (
+                                        r.logprobs[r.token].item()
+                                        if result["logprobs"]
+                                        else None
+                                    ),
+                                    r.finish_reason,
+                                    _format_top_logprobs(
+                                        r.logprobs,
+                                        result["top_logprobs"],
+                                        current_tokenizer,
+                                    ),
+                                )
+                            )
+
+                            if r.finish_reason is not None:
+                                result["rqueue"].put(None)
+                                # Answered: a later failure isn't its.
+                                result["done"] = True
+                                self.prompt_cache.insert_cache(
+                                    current_model_key,
+                                    r.all_tokens[:],
+                                    r.prompt_cache,
+                                    cache_type="assistant",
+                                )
+                                self._trim_to_cap(batch_generator)
+                                del batch_results[r.uid]
+
+                            if result["ctx"]._should_stop:
+                                uids_to_remove.append(r.uid)
+
+                    uids_to_remove = self._share_object(uids_to_remove)
+                    if uids_to_remove:
+                        batch_generator.remove(uids_to_remove)
+                        for uid in uids_to_remove:
+                            # It may have already been removed during
+                            # generation
+                            batch_results.pop(uid, None)
+                    # The budget holds while prefills grow, not only at inserts.
+                    self._trim_to_cap(batch_generator)
+                    # Idle work (a warm-up) between rounds isn't a request's.
+                    self._busy = bool(batch_results)
+            except Exception as e:
+                # One request must not stop the server: the requests in work
+                # get the error, the batch is dropped, serving goes on.
+                # Ranks must stay in step: in distributed mode it stays fatal.
+                if self._is_distributed:
+                    raise
+                logging.exception(
+                    f"Generation failed; the requests in work get the error: {e}"
+                )
+                failed = [
+                    r["rqueue"] for r in batch_results.values() if not r.get("done")
+                ]
+                # A request put back for later stays queued: not failed now.
+                waiting = [x[0] for x in unprocessed_requests if isinstance(x, tuple)]
+                failed += [
+                    q for q in taken if all(q is not f for f in failed + waiting)
+                ]
+                for rqueue in failed:
+                    rqueue.put(e)
+                batch_results = {}
+                if batch_generator is not None:
+                    try:
+                        batch_generator.close()
+                    except Exception:
+                        pass
+                batch_generator = None
+                current_model = current_tokenizer = current_model_key = None
+                drain_batch = False
+                self._busy = False
+                gc.collect()
+                mx.clear_cache()
 
         # Make sure the model and prompt cache are destroyed in the generation
         # thread under same stream.
@@ -1292,10 +1511,13 @@ class ResponseGenerator:
         sent = [-1]
 
         def progress(tokens_processed, tokens_total):
+            self._touch_progress()
             if tokens_processed > sent[0] or tokens_processed == tokens_total:
                 sent[0] = max(sent[0], tokens_processed)
                 rqueue.put((tokens_processed, tokens_total))
 
+        self._busy = True
+        self._touch_progress()
         try:
             # Load the model and tokenizer
             model = self.model_provider.model
@@ -1305,7 +1527,10 @@ class ResponseGenerator:
             image_inputs = None
             if request.images or request.audios:
                 image_inputs = self.model_provider.image_inputs
-                if request.images and (image_inputs is None or not getattr(image_inputs, "accepts_images", True)):
+                if request.images and (
+                    image_inputs is None
+                    or not getattr(image_inputs, "accepts_images", True)
+                ):
                     raise ValueError(
                         "This model does not accept image inputs (no vision "
                         "tower / image processor). Use a vision-capable model "
@@ -1338,6 +1563,8 @@ class ResponseGenerator:
                     prompt, input_embeddings, cache_prompt = image_inputs.build(
                         prompt, request.images
                     )
+                # Encoding the media took a while: that's progress.
+                self._touch_progress()
             stop_sequences, text_sm = self._make_state_machine(
                 self.model_provider.model_key,
                 tokenizer,
@@ -1362,11 +1589,10 @@ class ResponseGenerator:
 
             # Make the sampler and logit processor
             sampler = _make_sampler(args, tokenizer)
-            logits_processors = _make_logits_processors(args)
+            logits_processors = _make_logits_processors(args, tokenizer)
 
             use_draft = (
-                self.model_provider.draft_model is not None
-                and input_embeddings is None
+                self.model_provider.draft_model is not None and input_embeddings is None
             )
             n_main = len(make_prompt_cache(model))
             prompt_embeddings = input_embeddings
@@ -1406,9 +1632,7 @@ class ResponseGenerator:
                     if use_draft:
                         cache += make_prompt_cache(self.model_provider.draft_model)
 
-                self._log_prefill_step(
-                    model, len(cache_prompt), ctx.prompt_cache_count
-                )
+                self._log_prefill_step(model, len(cache_prompt), ctx.prompt_cache_count)
 
                 # Prefill up to the end of the system and user segments and
                 # save a checkpoint at each, as the batched path does. A
@@ -1433,8 +1657,7 @@ class ResponseGenerator:
                             stream,
                             progress,
                             ctx,
-                            step_divisor=self._opt("oom_retry_step_divisor")
-                            ** attempt,
+                            step_divisor=self._opt("oom_retry_step_divisor") ** attempt,
                         )
                     except RuntimeError as e:
                         if attempt or self._is_distributed or not _is_metal_oom(e):
@@ -1505,6 +1728,7 @@ class ResponseGenerator:
                     quantized_kv_start=self.cli_args.quantized_kv_start,
                 )
                 for gen in steps:
+                    self._touch_progress()
                     finish_reason = gen.finish_reason
 
                     # Token-level stop word detection
@@ -1515,7 +1739,8 @@ class ResponseGenerator:
                         Response(
                             gen.text,
                             gen.token,
-                            gen.logprobs[gen.token].item(),
+                            # .item() waits for the next step: only read when asked.
+                            gen.logprobs[gen.token].item() if args.logprobs else None,
                             finish_reason,
                             _format_top_logprobs(
                                 gen.logprobs, args.top_logprobs, tokenizer
@@ -1534,8 +1759,14 @@ class ResponseGenerator:
                         break
 
                     n_out += 1
-                    if handoff_ok and n_out < args.max_tokens and self._others_waiting():
-                        handoff = Handoff(rqueue, args, ctx, None, cache_key, args.max_tokens - n_out)
+                    if (
+                        handoff_ok
+                        and n_out < args.max_tokens
+                        and self._others_waiting()
+                    ):
+                        handoff = Handoff(
+                            rqueue, args, ctx, None, cache_key, args.max_tokens - n_out
+                        )
                         break
             finally:
                 # Closed here, not when collected: the cache then holds the
@@ -1547,6 +1778,10 @@ class ResponseGenerator:
                     set_vision_spans(None)
                 if set_media_positions is not None:
                     set_media_positions(None)
+                # Qwen4: the image positions of a request that didn't finish.
+                clear_image_prompt = getattr(model, "clear_image_prompt", None)
+                if input_embeddings is not None and clear_image_prompt is not None:
+                    clear_image_prompt()
 
             if handoff is not None:
                 handoff.cache = cache[:n_main]
@@ -1565,8 +1800,19 @@ class ResponseGenerator:
 
         except Exception as e:
             rqueue.put(e)
+        finally:
+            self._busy = False
 
-    def warm_next_turn(self, model_key, request, args, content, tool_calls, reasoning="", echoes_reasoning=False):
+    def warm_next_turn(
+        self,
+        model_key,
+        request,
+        args,
+        content,
+        tool_calls,
+        reasoning="",
+        echoes_reasoning=False,
+    ):
         """After a chat request: the conversation with this answer, as the
         client will send it back, gets prefilled while the server is idle
         and stored as a cache entry. A model whose cache can't be trimmed
@@ -1579,20 +1825,29 @@ class ResponseGenerator:
         options or tools."""
         if not getattr(self.cli_args, "warm_next_turn", True) or self._is_distributed:
             return
-        if request.request_type != "chat" or getattr(request, "images", None) or getattr(request, "audios", None):
+        if (
+            request.request_type != "chat"
+            or getattr(request, "images", None)
+            or getattr(request, "audios", None)
+        ):
             return
-        message = self._answer_as_sent_back(request, content, tool_calls, reasoning, echoes_reasoning)
+        message = self._answer_as_sent_back(
+            request, content, tool_calls, reasoning, echoes_reasoning
+        )
         self._warm_jobs.append((model_key, request, args, message))
 
     @staticmethod
-    def _answer_as_sent_back(request, content, tool_calls, reasoning="", echoes_reasoning=False):
+    def _answer_as_sent_back(
+        request, content, tool_calls, reasoning="", echoes_reasoning=False
+    ):
         """The answer as the client's next request carries it."""
         message = {"role": "assistant", "content": content}
         # A client that sends the reasoning back (Anthropic clients send
         # their thinking blocks; others show it in earlier turns) gets it
         # rendered by a thinking template: the next turn has it too.
         echoes_reasoning = echoes_reasoning or any(
-            m.get("role") == "assistant" and m.get("reasoning_content") for m in request.messages
+            m.get("role") == "assistant" and m.get("reasoning_content")
+            for m in request.messages
         )
         if reasoning and echoes_reasoning:
             message["reasoning_content"] = reasoning
@@ -1610,11 +1865,15 @@ class ResponseGenerator:
             chat_template_args = {**chat_template_args, **args.chat_template_kwargs}
 
         def render(filler, role):
-            messages = json.loads(json.dumps(request.messages)) + [json.loads(json.dumps(message))]
+            messages = json.loads(json.dumps(request.messages)) + [
+                json.loads(json.dumps(message))
+            ]
             for m in messages:
                 content = m.get("content")
                 if isinstance(content, list):
-                    m["content"] = "".join(f.get("text", "") for f in content if f.get("type") == "text")
+                    m["content"] = "".join(
+                        f.get("text", "") for f in content if f.get("type") == "text"
+                    )
                 elif content is None:
                     m["content"] = ""
                 for tc in m.get("tool_calls") or []:
@@ -1625,7 +1884,11 @@ class ResponseGenerator:
                         func["arguments"] = json.loads(func["arguments"])
             if role == "tool":
                 messages += [
-                    {"role": "tool", "tool_call_id": tc.get("id", ""), "content": filler}
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "content": filler,
+                    }
                     for tc in message["tool_calls"]
                 ]
             else:
@@ -1666,14 +1929,25 @@ class ResponseGenerator:
         if not renders:
             raise error
         n = 0
-        while all(n < len(r) for r in renders) and all(r[n] == renders[0][n] for r in renders):
+        while all(n < len(r) for r in renders) and all(
+            r[n] == renders[0][n] for r in renders
+        ):
             n += 1
         # Text before the message can still merge with a message no probe
         # starts like: end the entry at a special token (never merged) when
         # one is near, else a token earlier.
         special = set(getattr(tokenizer, "all_special_ids", None) or [])
-        special |= set((getattr(tokenizer, "added_tokens_encoder", None) or {}).values())
-        cut = next((i + 1 for i in range(n - 1, max(n - 16, 0) - 1, -1) if renders[0][i] in special), None)
+        special |= set(
+            (getattr(tokenizer, "added_tokens_encoder", None) or {}).values()
+        )
+        cut = next(
+            (
+                i + 1
+                for i in range(n - 1, max(n - 16, 0) - 1, -1)
+                if renders[0][i] in special
+            ),
+            None,
+        )
         return list(renders[0][: cut if cut is not None else max(n - 1, 0)])
 
     def _warm_next(self, job, stream):
@@ -1692,11 +1966,13 @@ class ResponseGenerator:
         if model is None or self.model_provider.draft_model is not None:
             return
         if key != self.model_provider.model_key:
-            return   # another model is loaded now
+            return  # another model is loaded now
         try:
             if stays_trimmable(make_prompt_cache(model)):
-                return   # a trimmable cache reuses a longer entry anyway
-            tokens = self._next_turn_tokens(self.model_provider.tokenizer, request, args, message)
+                return  # a trimmable cache reuses a longer entry anyway
+            tokens = self._next_turn_tokens(
+                self.model_provider.tokenizer, request, args, message
+            )
         except Exception as e:
             logging.debug(f"Prompt cache: next turn not warmed: {e!r}")
             return
@@ -1718,7 +1994,9 @@ class ResponseGenerator:
             done = 0
             while done < len(rest):
                 if not self.requests.empty():
-                    logging.info("Prompt cache: next turn not warmed (a request came in)")
+                    logging.info(
+                        "Prompt cache: next turn not warmed (a request came in)"
+                    )
                     return
                 # The cache grows each chunk: still only into free memory.
                 nbytes = sum(c.nbytes for c in cache if c is not None)
@@ -1742,7 +2020,9 @@ class ResponseGenerator:
         cap = getattr(self.cli_args, "prompt_cache_bytes", None)
         if cap is not None:
             self.prompt_cache.trim_to(n_bytes=cap)
-        logging.info(f"Prompt cache: warmed the next turn: {len(rest)} tokens on top of {reused}")
+        logging.info(
+            f"Prompt cache: warmed the next turn: {len(rest)} tokens on top of {reused}"
+        )
 
     def _memory_shortfall(self, nbytes, budget):
         """checkpoint_room with the current memory in use, or None if the
@@ -1915,7 +2195,9 @@ class ResponseGenerator:
                 # positions past the last checkpoint, the sliding windows).
                 key = self.model_provider.model_key
                 nbytes = sum(c.nbytes for c in cache if c is not None)
-                added = lambda: self.prompt_cache.insert_nbytes(key, prompt[:end], cache)
+                added = lambda: self.prompt_cache.insert_nbytes(
+                    key, prompt[:end], cache
+                )
                 cap = getattr(cli_args, "prompt_cache_bytes", None)
                 if cap is not None:
                     if nbytes + added() > cap:
@@ -1966,6 +2248,8 @@ class ResponseGenerator:
             except QueueEmpty:
                 if not self.generation_available():
                     raise RuntimeError("generation thread died") from None
+                if self._is_stalled():
+                    raise RuntimeError("generation stalled") from None
 
     def generate(
         self,
@@ -2004,6 +2288,10 @@ class ResponseGenerator:
 
 class APIHandler(BaseHTTPRequestHandler):
     anthropic: Optional[anthropic_api.MessageStream] = None
+    responses_stream: Optional[responses_api.ResponseStream] = None
+    # The stream format of the request's API (Anthropic or Responses), None
+    # for chat completions.
+    wire = None
 
     def __init__(
         self,
@@ -2055,12 +2343,13 @@ class APIHandler(BaseHTTPRequestHandler):
             "/v1/chat/completions": self.handle_chat_completions,
             "/chat/completions": self.handle_chat_completions,
             "/v1/messages": self.handle_chat_completions,
+            "/v1/responses": self.handle_chat_completions,
         }
 
         # Without the query: Anthropic's beta clients (Claude Code, the SDK's
         # client.beta.messages) post to /v1/messages?beta=true.
         self.route = self.path.split("?", 1)[0]
-        if self.route not in request_factories:
+        if self.route not in request_factories and self.route != "/tokenize":
             self._set_completion_headers(404)
             self.end_headers()
             self.wfile.write(b"Not Found")
@@ -2071,17 +2360,23 @@ class APIHandler(BaseHTTPRequestHandler):
         if content_length is None:
             self._set_completion_headers(411)
             self.end_headers()
-            self.wfile.write(
-                self._error(411, "Content-Length header is required")
-            )
+            self.wfile.write(self._error(411, "Content-Length header is required"))
             return
         try:
             content_length = int(content_length)
+            if content_length < 0:
+                raise ValueError
         except ValueError:
             self._set_completion_headers(400)
             self.end_headers()
+            self.wfile.write(self._error(400, "Invalid Content-Length header"))
+            return
+        # A body is read whole into memory: refused above the cap.
+        if content_length > MAX_BODY_BYTES:
+            self._set_completion_headers(413)
+            self.end_headers()
             self.wfile.write(
-                self._error(400, "Invalid Content-Length header")
+                self._error(413, f"Request body over {MAX_BODY_BYTES} bytes")
             )
             return
         raw_body = self.rfile.read(content_length)
@@ -2091,9 +2386,7 @@ class APIHandler(BaseHTTPRequestHandler):
             logging.error(f"JSONDecodeError: {e} - Raw body: {raw_body.decode()}")
             self._set_completion_headers(400)
             self.end_headers()
-            self.wfile.write(
-                self._error(400, f"Invalid JSON in request body: {e}")
-            )
+            self.wfile.write(self._error(400, f"Invalid JSON in request body: {e}"))
             return
 
         if logging.getLogger().isEnabledFor(logging.DEBUG):
@@ -2104,9 +2397,11 @@ class APIHandler(BaseHTTPRequestHandler):
             logging.error(f"Invalid Request Body: {debug_body}")
             self._set_completion_headers(400)
             self.end_headers()
-            self.wfile.write(
-                self._error(400, "Request should be a JSON dictionary")
-            )
+            self.wfile.write(self._error(400, "Request should be a JSON dictionary"))
+            return
+
+        if self.route == "/tokenize":
+            self.handle_tokenize()
             return
 
         # Anthropic Messages API: run as a chat request, answer in its format.
@@ -2125,9 +2420,31 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.body.get("model", "default_model")
             )
 
+        # OpenAI Responses API: the same, in its format.
+        self.responses_stream = None
+        if self.route == "/v1/responses":
+            original = self.body
+            try:
+                self.body = responses_api.to_chat_request(original)
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                self._set_completion_headers(400)
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(responses_api.error_body(400, str(e))).encode()
+                )
+                return
+            self.responses_stream = responses_api.ResponseStream(
+                self.body.get("model", "default_model"), original
+            )
+        self.wire = self.anthropic or self.responses_stream
+
         # Extract request parameters from the body
         self.stream = self.body.get("stream", False)
         self.stream_options = self.body.get("stream_options", None)
+        if self.stream_options is not None and not isinstance(
+            self.stream_options, dict
+        ):
+            self.stream_options = None
         self.requested_model = self.body.get("model", "default_model")
         self.requested_draft_model = self.body.get("draft_model", "default_model")
         self.num_draft_tokens = self.body.get(
@@ -2154,11 +2471,13 @@ class APIHandler(BaseHTTPRequestHandler):
         self.xtc_probability = self.body.get("xtc_probability", 0.0)
         self.xtc_threshold = self.body.get("xtc_threshold", 0.1)
         self.logit_bias = self.body.get("logit_bias", None)
+        self.ignore_eos = self.body.get("ignore_eos", False)
         self.logprobs = self.body.get("logprobs", False)
         self.top_logprobs = self.body.get("top_logprobs", -1)
         self.seed = self.body.get("seed", None)
         self.chat_template_kwargs = self.body.get("chat_template_kwargs")
         self.thinking_budget = self.body.get("thinking_budget", None)
+        self.recurrent_loops = self.body.get("recurrent_loops", None)
         self.cache_store = self.body.get("cache_store", True)
         try:
             self.validate_model_parameters()
@@ -2210,15 +2529,24 @@ class APIHandler(BaseHTTPRequestHandler):
         if max_val is not None and value > max_val:
             raise ValueError(f"{name} must be at most {max_val}")
 
-    def validate_model_parameters(self):
+    def validate_model_parameters(self) -> None:
         """Validate that the passed model parameters have correct types and values."""
         self._validate("stream", bool)
-        self._validate("max_tokens", int, min_val=0)
-        if self.thinking_budget is not None and (not isinstance(self.thinking_budget, int)
-                                                 or isinstance(self.thinking_budget, bool) or self.thinking_budget < 0):
+        self._validate("max_tokens", int, min_val=1)
+        if self.thinking_budget is not None and (
+            not isinstance(self.thinking_budget, int)
+            or isinstance(self.thinking_budget, bool)
+            or self.thinking_budget < 0
+        ):
             raise ValueError("thinking_budget must be a non-negative integer")
         if not isinstance(self.cache_store, bool):
             raise ValueError("cache_store must be true or false")
+        if self.recurrent_loops is not None and (
+            not isinstance(self.recurrent_loops, int)
+            or isinstance(self.recurrent_loops, bool)
+            or not 1 <= self.recurrent_loops <= 4
+        ):
+            raise ValueError("recurrent_loops must be an integer from 1 to 4")
         self._validate("temperature", (float, int), min_val=0)
         self._validate("top_p", (float, int), min_val=0, max_val=1)
         self._validate("top_k", int, min_val=0)
@@ -2233,11 +2561,14 @@ class APIHandler(BaseHTTPRequestHandler):
         self._validate("logprobs", bool)
         self._validate("top_logprobs", int, min_val=0, max_val=11, whitelist=[-1])
         self._validate("xtc_probability", float, min_val=0, max_val=1)
-        self._validate("xtc_threshold", float, min_val=0, max_val=1)
+        # apply_xtc rejects anything above 0.5; keep the two ranges in step so a
+        # request is refused here rather than deeper in the sampler.
+        self._validate("xtc_threshold", float, min_val=0, max_val=0.5)
         self._validate("requested_model", str)
         self._validate("adapter", str, optional=True)
         self._validate("seed", int, optional=True)
         self._validate("logit_bias", dict, optional=True)
+        self._validate("ignore_eos", bool)
 
         if self.logit_bias is not None:
             try:
@@ -2284,6 +2615,24 @@ class APIHandler(BaseHTTPRequestHandler):
             dict: A dictionary containing the response, in the same format as
               OpenAI's API.
         """
+        # gpt-oss-family models emit OpenAI's "harmony" multi-channel format
+        # (<|channel|>NAME<|message|>BODY<|end|>...), which the reasoning-split
+        # state machine above never detects (it only matches a single fixed
+        # start/end token pair, e.g. <think>/</think> — harmony's <|channel|>
+        # is one token shared across every channel boundary, with the channel
+        # name generated as ordinary text). Unpatched, raw channel markers
+        # land verbatim in message.content. Only applied when NOT streaming:
+        # the harmony parser needs the fully-accumulated text to correctly
+        # attribute a channel's content, which only the non-streaming path
+        # ever has in `text`; streaming-safe incremental splitting is a
+        # follow-up. See mlx_lm.harmony and ml-explore/mlx-lm#875.
+        if not self.stream and text:
+            tokenizer = self.response_generator.model_provider.tokenizer
+            if tokenizer is not None and has_harmony_format(tokenizer):
+                text, harmony_reasoning = parse_harmony_response(text)
+                if harmony_reasoning:
+                    reasoning_text = (reasoning_text or "") + harmony_reasoning
+
         token_logprobs = token_logprobs or []
         top_logprobs = top_tokens or []
         tool_calls = tool_calls or []
@@ -2368,9 +2717,80 @@ class APIHandler(BaseHTTPRequestHandler):
                 return word
         return None
 
+    def _send_json(self, status_code, body):
+        self._set_completion_headers(status_code)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+        self.wfile.flush()
+
+    def handle_tokenize(self):
+        """POST /tokenize: the loaded model's tokens for a prompt, or for
+        chat messages templated as /v1/chat/completions would."""
+        body = self.body
+        prompt = body.get("prompt")
+        messages = body.get("messages")
+        add_special_tokens = body.get("add_special_tokens", True)
+        return_token_strs = body.get("return_token_strs", False)
+        provider = self.response_generator.model_provider
+        tokenizer = provider.tokenizer
+
+        if (prompt is None) == (messages is None):
+            error = "Exactly one of prompt or messages is required"
+        elif prompt is not None and not isinstance(prompt, str):
+            error = "prompt must be of type str"
+        elif messages is not None and not isinstance(messages, list):
+            error = "messages must be of type list"
+        elif not isinstance(add_special_tokens, bool):
+            error = "add_special_tokens must be of type bool"
+        elif not isinstance(return_token_strs, bool):
+            error = "return_token_strs must be of type bool"
+        else:
+            error = None
+        if error is not None:
+            self._send_json(400, {"error": error})
+            return
+        if tokenizer is None:
+            self._send_json(503, {"error": "No model is loaded"})
+            return
+
+        try:
+            if prompt is not None:
+                tokens = tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+            else:
+                request = CompletionRequest(
+                    "chat",
+                    "",
+                    messages,
+                    body.get("tools") or None,
+                    body.get("role_mapping"),
+                )
+                options = types.SimpleNamespace(
+                    chat_template_kwargs=body.get("chat_template_kwargs")
+                )
+                tokens = self.response_generator._tokenize(tokenizer, request, options)[
+                    0
+                ]
+            response = {"tokens": list(tokens), "count": len(tokens)}
+            args = getattr(provider.model, "args", None)
+            max_len = (
+                _max_model_len(vars(args))
+                if args is not None and hasattr(args, "__dict__")
+                else None
+            )
+            if max_len is not None:
+                response["max_model_len"] = max_len
+            if return_token_strs:
+                response["token_strs"] = tokenizer.convert_ids_to_tokens(tokens)
+        except Exception as e:
+            self._send_json(400, {"error": str(e)})
+            return
+        self._send_json(200, response)
+
     def _error(self, status: int, message: str) -> bytes:
         if getattr(self, "route", None) == "/v1/messages":
             return json.dumps(anthropic_api.error_body(status, message)).encode()
+        if getattr(self, "route", None) == "/v1/responses":
+            return json.dumps(responses_api.error_body(status, message)).encode()
         return json.dumps({"error": message}).encode()
 
     def _as_client_has_it(self, call: dict) -> dict:
@@ -2380,9 +2800,33 @@ class APIHandler(BaseHTTPRequestHandler):
             call["id"] = anthropic_api.tool_use_id(call.get("id"))
         return call
 
+    def _write_failure(self, message: str):
+        """An error for a request whose response has started: an error event
+        on a stream, else a 500 in place of the pending 200."""
+        if not self.stream:
+            self._headers_buffer = []
+            body = self._error(500, message)
+            self._set_completion_headers(500)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.anthropic is not None:
+            data = anthropic_api.error_body(500, message)
+            self.wfile.write(f"event: error\ndata: {json.dumps(data)}\n\n".encode())
+        elif self.responses_stream is not None:
+            snap = self.responses_stream._snapshot("failed")
+            snap["error"] = {"code": "server_error", "message": message}
+            self.wfile.write(
+                self.responses_stream._event("response.failed", {"response": snap})
+            )
+        else:
+            data = {"error": {"message": message, "type": "server_error"}}
+            self.wfile.write(f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n".encode())
+        self.wfile.flush()
+
     def _write_chunk(self, resp: dict):
-        if self.anthropic is not None:
-            self.wfile.write(self.anthropic.chunk(resp))
+        if self.wire is not None:
+            self.wfile.write(self.wire.chunk(resp))
         else:
             self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
 
@@ -2399,6 +2843,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 model=self.requested_model,
                 draft=self.requested_draft_model,
                 adapter=self.adapter,
+                loops=self.recurrent_loops,
             ),
             sampling=SamplingArguments(
                 temperature=self.temperature,
@@ -2416,6 +2861,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 presence_context_size=self.presence_context_size,
                 frequency_penalty=self.frequency_penalty,
                 frequency_context_size=self.frequency_context_size,
+                ignore_eos=self.ignore_eos,
             ),
             stop_words=stop_words,
             max_tokens=self.max_tokens,
@@ -2455,9 +2901,9 @@ class APIHandler(BaseHTTPRequestHandler):
         if self.stream:
             self._set_stream_headers(200)
             self.end_headers()
-            if self.anthropic is not None:
+            if self.wire is not None:
                 self.wfile.write(
-                    self.anthropic.start(len(ctx.prompt), ctx.prompt_cache_count)
+                    self.wire.start(len(ctx.prompt), ctx.prompt_cache_count)
                 )
                 self.wfile.flush()
             logging.debug("Starting stream:")
@@ -2492,12 +2938,14 @@ class APIHandler(BaseHTTPRequestHandler):
         # The whole answer (the stream sends and resets text / tool_calls).
         answer_text = ""
         answer_reasoning = ""
-        answer_calls = []   # as sent to the client, with their ids
+        dropped_text = ""
+        answer_calls = []  # as sent to the client, with their ids
 
         def send_calls(calls):
             formatted = tool_formatter(calls)
             answer_calls.extend(formatted)
             return formatted
+
         first_token_at = last_token_at = None
         n_tokens = n_drafted = 0
 
@@ -2511,8 +2959,12 @@ class APIHandler(BaseHTTPRequestHandler):
             provider = self.response_generator.model_provider
             tokenizer = provider.tokenizer
             budget = args.thinking_budget
-            if budget is not None and (request.images or request.audios or not getattr(tokenizer, "has_thinking", False)
-                                       or ctx.model_key != provider.model_key):
+            if budget is not None and (
+                request.images
+                or request.audios
+                or not getattr(tokenizer, "has_thinking", False)
+                or ctx.model_key != provider.model_key
+            ):
                 budget = None
             thought = 0
             budget_spent = False
@@ -2525,8 +2977,14 @@ class APIHandler(BaseHTTPRequestHandler):
                     # itself (a partial match held in the buffer).
                     # (A token that ends the response -- EOS, a stop word --
                     # ends it as it would.)
-                    if (budget is not None and not budget_spent and prev_state == "reasoning"
-                            and thought >= budget and not sm_state[3] and gen.finish_reason is None):
+                    if (
+                        budget is not None
+                        and not budget_spent
+                        and prev_state == "reasoning"
+                        and thought >= budget
+                        and not sm_state[3]
+                        and gen.finish_reason is None
+                    ):
                         budget_spent = True
                         switched = True
                         break
@@ -2537,34 +2995,41 @@ class APIHandler(BaseHTTPRequestHandler):
                     n_tokens += 1
                     n_drafted += bool(getattr(gen, "from_draft", False))
 
-                    # Advance the text state machine to strip control sequences
+                    # Advance the text state machine to strip control sequences.
+                    # One chunk can cross a state change: each part goes by
+                    # its own state (text in other states, e.g. a message
+                    # header, is dropped).
                     if gen.finish_reason == "stop":
                         sm_state, current_state = TextStateMachine.discard(sm_state)
-                        clean_text = ""
+                        parts = [(current_state, "")]
                     elif gen.finish_reason == "length":
-                        sm_state, clean_text, current_state = TextStateMachine.step(
-                            sm_state, gen.text
+                        sm_state, parts = TextStateMachine.split(sm_state, gen.text)
+                        sm_state, flushed, current_state = TextStateMachine.flush(
+                            sm_state
                         )
-                        sm_state, flushed, current_state = TextStateMachine.flush(sm_state)
-                        clean_text += flushed
+                        parts.append((current_state, flushed))
                     else:
-                        sm_state, clean_text, current_state = TextStateMachine.step(
-                            sm_state, gen.text
-                        )
+                        sm_state, parts = TextStateMachine.split(sm_state, gen.text)
+                        current_state = parts[-1][0]
 
-                    # Collect the clean text by state: reasoning, tool, or normal
-                    if current_state == "reasoning":
-                        reasoning_text += clean_text
-                        answer_reasoning += clean_text
-                    elif current_state == "tool":
-                        tool_text += clean_text
-                    elif current_state == "normal":
-                        if prev_state == "tool":
-                            tool_calls.append(tool_text)
-                            tool_text = ""
-                            made_tool_call = True
-                        text += clean_text
-                        answer_text += clean_text
+                    for part_state, clean_text in parts:
+                        if part_state == "reasoning":
+                            reasoning_text += clean_text
+                            answer_reasoning += clean_text
+                        elif part_state == "tool":
+                            tool_text += clean_text
+                        elif part_state == "normal":
+                            if prev_state == "tool":
+                                tool_calls.append(tool_text)
+                                tool_text = ""
+                                made_tool_call = True
+                            text += clean_text
+                            answer_text += clean_text
+                        else:
+                            # Another state's text (a message header) is
+                            # dropped; kept in case it was all there was.
+                            dropped_text += clean_text
+                        prev_state = part_state
 
                     # Add the tokens and logprobs to the vars.
                     tokens.append(gen.token)
@@ -2578,10 +3043,15 @@ class APIHandler(BaseHTTPRequestHandler):
                         and current_state != "tool"
                         and (text or tool_calls or reasoning_text)
                     ):
+                        formatted = send_calls(tool_calls)
+                        folded, _ = tool_formatter.fold_unparsed(text, None)
+                        # The next turn's warm-up holds what the client got.
+                        answer_text += folded[len(text) :]
+                        text = folded
                         resp = self.generate_response(
                             text,
                             None,
-                            tool_calls=send_calls(tool_calls),
+                            tool_calls=formatted,
                             reasoning_text=reasoning_text,
                         )
                         self._write_chunk(resp)
@@ -2613,11 +3083,15 @@ class APIHandler(BaseHTTPRequestHandler):
                 if len(tokens) + len(closing) > args.max_tokens:
                     finish_reason = "length"
                     break
-                logging.info(f"Thinking budget of {args.thinking_budget} tokens spent: the answer goes on.")
+                logging.info(
+                    f"Thinking budget of {args.thinking_budget} tokens spent: the answer goes on."
+                )
                 # Through the state machine as if generated, the note and
                 # then the close: the reasoning ends for the client too.
                 for piece in (THINKING_BUDGET_NOTE, tokenizer.think_end + "\n\n"):
-                    sm_state, clean_text, current_state = TextStateMachine.step(sm_state, piece)
+                    sm_state, clean_text, current_state = TextStateMachine.step(
+                        sm_state, piece
+                    )
                     if current_state == "reasoning":
                         reasoning_text += clean_text
                         answer_reasoning += clean_text
@@ -2638,15 +3112,19 @@ class APIHandler(BaseHTTPRequestHandler):
                     finish_reason = "length"
                     break
                 carried = CompletionRequest(
-                    request_type=request.request_type, prompt=request.prompt, messages=request.messages,
-                    tools=request.tools, role_mapping=request.role_mapping,
+                    request_type=request.request_type,
+                    prompt=request.prompt,
+                    messages=request.messages,
+                    tools=request.tools,
+                    role_mapping=request.role_mapping,
                     prompt_tokens=list(ctx.prompt) + tokens,
                 )
                 left = args.max_tokens - len(tokens)
                 # A seed goes on rather than repeating the first part's draws.
                 seed = None if args.seed is None else args.seed + 1
                 ctx, response = self.response_generator.generate(
-                    carried, replace(args, max_tokens=left, thinking_budget=None, seed=seed),
+                    carried,
+                    replace(args, max_tokens=left, thinking_budget=None, seed=seed),
                     progress_callback=keepalive_callback,
                 )
 
@@ -2656,25 +3134,38 @@ class APIHandler(BaseHTTPRequestHandler):
 
             if finish_reason == "stop" and made_tool_call:
                 finish_reason = "tool_calls"
+            # A model that skipped its format's header: its words, not nothing.
+            if (
+                not answer_text
+                and not answer_reasoning
+                and not made_tool_call
+                and dropped_text.strip()
+            ):
+                text += dropped_text
+                answer_text += dropped_text
+            formatted = send_calls(tool_calls)
+            folded, finish_reason = tool_formatter.fold_unparsed(text, finish_reason)
+            answer_text += folded[len(text) :]
+            text = folded
 
             if self.stream:
                 resp = self.generate_response(
                     text,
                     finish_reason,
-                    tool_calls=send_calls(tool_calls),
+                    tool_calls=formatted,
                     reasoning_text=reasoning_text,
                 )
                 self._write_chunk(resp)
                 self.wfile.flush()
-                if self.anthropic is not None:
+                if self.wire is not None:
                     self.wfile.write(
-                        self.anthropic.stop(
-                            len(tokens), self._matched_stop(finish_reason, tokens, stop_words)
+                        self.wire.stop(
+                            len(tokens),
+                            self._matched_stop(finish_reason, tokens, stop_words),
                         )
                     )
-                elif (
-                    self.stream_options is not None
-                    and self.stream_options["include_usage"]
+                elif self.stream_options is not None and self.stream_options.get(
+                    "include_usage"
                 ):
                     resp = self.completion_usage_response(
                         len(first_ctx.prompt),
@@ -2683,9 +3174,10 @@ class APIHandler(BaseHTTPRequestHandler):
                     )
                     self._write_chunk(resp)
                     self.wfile.flush()
-                if self.anthropic is None:
+                if self.wire is None:
                     self.wfile.write("data: [DONE]\n\n".encode())
                 self.wfile.flush()
+                self._response_done = True
             else:
                 resp = self.generate_response(
                     text,
@@ -2697,13 +3189,17 @@ class APIHandler(BaseHTTPRequestHandler):
                     top_tokens=top_tokens,
                     tokens=tokens,
                     reasoning_text=reasoning_text,
-                    tool_calls=send_calls(tool_calls),
+                    tool_calls=formatted,
                 )
                 if self.anthropic is not None:
                     resp = anthropic_api.to_message(
                         resp,
                         self.anthropic.model,
                         self._matched_stop(finish_reason, tokens, stop_words),
+                    )
+                elif self.responses_stream is not None:
+                    resp = responses_api.to_response(
+                        resp, self.responses_stream.model, self.responses_stream.body
                     )
                 if logging.getLogger().isEnabledFor(logging.DEBUG):
                     response_debug = json.dumps(resp, indent="\t")
@@ -2714,7 +3210,22 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(response_json)
                 self.wfile.flush()
-            if finish_reason in ("stop", "tool_calls") and getattr(args, "cache_store", True):
+                self._response_done = True
+            if finish_reason in ("stop", "tool_calls") and getattr(
+                args, "cache_store", True
+            ):
+                # The answer as the client got it: a non-streamed harmony
+                # reply was split into content and reasoning (generate_response).
+                if not self.stream and answer_text:
+                    tok = self.response_generator.model_provider.tokenizer
+                    if tok is not None and has_harmony_format(tok):
+                        answer_text, harmony_reasoning = parse_harmony_response(
+                            answer_text
+                        )
+                        if harmony_reasoning:
+                            answer_reasoning = (
+                                answer_reasoning or ""
+                            ) + harmony_reasoning
                 self.response_generator.warm_next_turn(
                     ctx.model_key,
                     request,
@@ -2722,13 +3233,25 @@ class APIHandler(BaseHTTPRequestHandler):
                     answer_text,
                     [self._as_client_has_it(c) for c in answer_calls],
                     reasoning=answer_reasoning,
-                    echoes_reasoning=self.anthropic is not None,
+                    echoes_reasoning=self.wire is not None,
                 )
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
             # Client disconnected mid-stream (Ctrl-C, timeout, navigated
             # away) -- the generation already did its useful work, so just
             # stop cleanly instead of crashing the request thread.
-            logging.debug(f"Client disconnected mid-response, stopping generation: {e!r}")
+            logging.info("Client disconnected during generation.")
+            logging.debug(f"Disconnect: {e!r}")
+        except Exception as e:
+            # The generation failed midway (the generation thread passed its
+            # error on): the client gets an error, not a dropped connection.
+            logging.error(f"Request failed during generation: {e}")
+            # After the whole response (e.g. the next turn's warm-up): no
+            # second answer on it.
+            if not getattr(self, "_response_done", False):
+                try:
+                    self._write_failure(str(e))
+                except OSError:
+                    pass
         finally:
             ctx.stop()
             # One line per request that produced a token, for clients that
@@ -2742,6 +3265,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     f"first_token_s={first_token_at - started:.3f} "
                     f"tokens={n_tokens} decode_s={last_token_at - first_token_at:.3f} "
                     f"drafted={n_drafted}"
+                    f"{_client_suffix(self.headers.get('X-LLMTray-Client'))}"
                 )
 
     def completion_usage_response(
@@ -2777,7 +3301,8 @@ class APIHandler(BaseHTTPRequestHandler):
             mx.array: A mx.array of the tokenized prompt from the request body
         """
         body = self.body
-        assert "messages" in body, "Request did not contain messages"
+        if not isinstance(body.get("messages"), list):
+            raise ValueError("Request did not contain messages")
 
         # Determine response type
         self.request_id = f"chatcmpl-{uuid.uuid4()}"
@@ -2806,7 +3331,8 @@ class APIHandler(BaseHTTPRequestHandler):
         # Determine response type
         self.request_id = f"cmpl-{uuid.uuid4()}"
         self.object_type = "text_completion"
-        assert "prompt" in self.body, "Request did not contain a prompt"
+        if not isinstance(self.body.get("prompt"), str):
+            raise ValueError("Request did not contain a prompt")
         return CompletionRequest(
             "text",
             self.body["prompt"],
@@ -2820,7 +3346,10 @@ class APIHandler(BaseHTTPRequestHandler):
         Respond to a GET request from a client.
         """
         path = self.path.split("?", 1)[0]
-        if any(path == p or path.startswith(p + "/") for p in ("/v1/models", "/api/v0/models")):
+        if any(
+            path == p or path.startswith(p + "/")
+            for p in ("/v1/models", "/api/v0/models")
+        ):
             # /api/v0/models is LM Studio's own REST convention -- some
             # clients probe that shape by default. Same OpenAI-shaped
             # response as /v1/models, not LM Studio's richer schema, but
@@ -2851,9 +3380,6 @@ class APIHandler(BaseHTTPRequestHandler):
         """
         Handle a GET request for the /v1/models endpoint.
         """
-        self._set_completion_headers(200)
-        self.end_headers()
-
         files = ["config.json", "model.safetensors.index.json", "tokenizer_config.json"]
 
         # /v1/models[/<id>] and LM Studio's /api/v0/models[/<id>]: the id is
@@ -2861,7 +3387,7 @@ class APIHandler(BaseHTTPRequestHandler):
         # the id for /api/v0/models, so it always listed nothing).
         path = unquote(self.path.split("?", 1)[0])
         prefix = "/api/v0/models" if path.startswith("/api/v0/models") else "/v1/models"
-        filter_repo_id = path[len(prefix):].strip("/") or None
+        filter_repo_id = path[len(prefix) :].strip("/") or None
 
         def probably_mlx_lm(repo):
             if repo.repo_type != "model":
@@ -2873,11 +3399,17 @@ class APIHandler(BaseHTTPRequestHandler):
             file_names = {f.file_path.name for f in repo.refs["main"].files}
             return all(f in file_names for f in files)
 
-        # Scan the cache directory for downloaded mlx models
-        hf_cache_info = scan_cache_dir()
-        downloaded_models = [
-            repo for repo in hf_cache_info.repos if probably_mlx_lm(repo)
-        ]
+        # Scan the cache directory for downloaded mlx models. A machine that only
+        # serves local paths may have no Hugging Face cache at all; that means no
+        # cached models, not a failed request.
+        try:
+            hf_cache_info = scan_cache_dir()
+        except CacheNotFound:
+            downloaded_models = []
+        else:
+            downloaded_models = [
+                repo for repo in hf_cache_info.repos if probably_mlx_lm(repo)
+            ]
 
         # Create a list of available models
         models = [
@@ -2910,8 +3442,12 @@ class APIHandler(BaseHTTPRequestHandler):
                 models.append({"id": alias, "object": "model", "created": self.created})
 
         response = {"object": "list", "data": models}
-
         response_json = json.dumps(response).encode()
+
+        # The status goes out only once the body is known. It used to be sent
+        # first, so a scan failure left the client with a 200 and no body.
+        self._set_completion_headers(200)
+        self.end_headers()
         self.wfile.write(response_json)
         self.wfile.flush()
 
@@ -2937,10 +3473,12 @@ def _run_http_server(
             **kwargs,
         ),
     )
-    warnings.warn(
-        "mlx_lm.server is not recommended for production as "
-        "it only implements basic security checks."
-    )
+    # Only reachable from this machine (the address bound): nothing to warn about.
+    if not ipaddress.ip_address(server_address[0]).is_loopback:
+        warnings.warn(
+            "mlx_lm.server is not recommended for production as "
+            "it only implements basic security checks."
+        )
     logging.info(f"Starting httpd at {host} on port {port}...")
     try:
         httpd.serve_forever()
@@ -2963,6 +3501,21 @@ def run(
         _run_http_server(host, port, response_generator)
     else:
         response_generator.join()
+
+
+def looped_model_config(cli_args) -> dict:
+    """Config overrides for a looped model (Dory). A flag left out keeps the
+    model's own value."""
+    out = {}
+    loops = getattr(cli_args, "recurrent_loops", None)
+    if loops is not None:
+        if not 1 <= loops <= 4:
+            raise ValueError(f"--recurrent-loops must be 1-4, got {loops}")
+        out["n_recurrent_loops"] = loops
+    mode = getattr(cli_args, "recurrent_kv_cache", None)
+    if mode is not None:
+        out["recurrent_kv_cache_mode"] = mode
+    return out
 
 
 def make_parser():
@@ -3206,6 +3759,14 @@ def make_parser():
         help="Maximum size in bytes of the KV caches",
     )
     parser.add_argument(
+        "--generation-stall-timeout",
+        type=int,
+        default=300,
+        help="Seconds without generation progress, with requests in work, "
+        "before /health reports unavailable and waiting requests fail. "
+        "0 disables the check (default: 300)",
+    )
+    parser.add_argument(
         "--kv-bits",
         type=int,
         default=None,
@@ -3242,6 +3803,34 @@ def make_parser():
         "--lazy-towers",
         action="store_true",
         help="Load the image and audio towers on their first use",
+    )
+    parser.add_argument(
+        "--recurrent-loops",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Looped models (Dory): how many times the recurrent block runs "
+        "per token, 1-4. More loops, better answers, slower. Default: the "
+        "model's config",
+    )
+    parser.add_argument(
+        "--recurrent-kv-cache",
+        choices=["per_loop", "last_loop"],
+        default=None,
+        help="Looped models (Dory): per_loop keeps a KV cache for every loop "
+        "(the trained setting); last_loop keeps only the last loop's: less "
+        "memory at long contexts, but earlier loops then read the last "
+        "loop's KV, so output depends on prefill chunking. Default: the "
+        "model's config",
+    )
+    parser.add_argument(
+        "--experts-on-disk",
+        type=float,
+        default=None,
+        metavar="SHARE",
+        help="Experimental: leave a MoE model's routed experts on disk and "
+        "keep SHARE (0-1) of each layer's in memory, read as needed. For a "
+        "model that doesn't fit memory; slower",
     )
     return parser
 

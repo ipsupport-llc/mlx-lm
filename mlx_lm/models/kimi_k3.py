@@ -16,9 +16,9 @@ from .base import (
     scaled_dot_product_attention,
 )
 from .cache import ArraysCache, KVCache
-from .gated_delta import gated_delta_update
+from .gated_delta import gated_delta_update, normalize_qk
 from .kimi_linear import ShortConv1d
-from .mla import MultiLinear
+from .mla import MultiLinear, latent_length, max_absorbed_queries
 from .switch_layers import SwitchGLU
 
 
@@ -361,9 +361,7 @@ class KimiK3DeltaAttention(nn.Module):
         k = qkv[..., P : 2 * P].reshape(B, 1, self.num_heads, self.head_dim)
         v = qkv[..., 2 * P :].reshape(B, 1, self.num_heads, self.head_dim)
 
-        eps = 1e-6 / self.head_dim
-        q = (self.scale**2) * mx.fast.rms_norm(q, None, eps)
-        k = self.scale * mx.fast.rms_norm(k, None, eps)
+        q, k = normalize_qk(q, k, inv_scale=self.scale, eps=1e-6)
 
         a_logits = self.f_b_proj(self.f_a_proj(x)).reshape(
             B, 1, self.num_heads, self.head_dim
@@ -448,10 +446,7 @@ class KimiK3DeltaAttention(nn.Module):
         k = qkv[..., P : 2 * P].reshape(B, T, self.num_heads, self.head_dim)
         v = qkv[..., 2 * P :].reshape(B, T, self.num_heads, self.head_dim)
 
-        inv_scale = self.scale
-        eps = 1e-6 / self.head_dim
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, eps)
-        k = inv_scale * mx.fast.rms_norm(k, None, eps)
+        q, k = normalize_qk(q, k, inv_scale=self.scale, eps=1e-6)
 
         a_logits = self.f_b_proj(self.f_a_proj(x)).reshape(
             B, T, self.num_heads, self.head_dim
@@ -518,6 +513,11 @@ class KimiK3MLAAttention(nn.Module):
             hidden, self.kv_lora_rank + self.qk_rope_head_dim, bias=False
         )
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=1e-6)
+        self._absorbed_dims = (
+            self.kv_lora_rank,
+            self.qk_nope_head_dim,
+            self.v_head_dim,
+        )
         self.embed_q = MultiLinear(
             self.qk_nope_head_dim, self.kv_lora_rank, self.num_heads
         )
@@ -563,7 +563,10 @@ class KimiK3MLAAttention(nn.Module):
                 mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
             )
 
-        if L == 1:
+        absorbed = L == 1 or L <= max_absorbed_queries(
+            *self._absorbed_dims, latent_length(kv_latent)
+        )
+        if absorbed:
             q_nope = self.embed_q(q_nope)
             k = v = kv_latent
         else:
@@ -574,7 +577,7 @@ class KimiK3MLAAttention(nn.Module):
             q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
         )
 
-        if L == 1:
+        if absorbed:
             output = self.unembed_out(output)
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)

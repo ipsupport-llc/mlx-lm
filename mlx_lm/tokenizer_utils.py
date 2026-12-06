@@ -6,10 +6,12 @@ import functools
 import importlib
 import inspect
 import json
+import warnings
 from functools import partial
 from json import JSONDecodeError
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from huggingface_hub.errors import StrictDataclassError
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
@@ -268,6 +270,7 @@ def _infer_thinking(tokenizer):
         ("<think>", "</think>"),
         ("<longcat_think>", "</longcat_think>"),
         ("<|think:start|>", "<|think:end|>"),
+        ("[THINK]", "[/THINK]"),
     ]
 
     # Single token thinking modes
@@ -281,6 +284,21 @@ def _infer_thinking(tokenizer):
             )
 
     # Multi token thinking modes
+    if _is_llm_jp_harmony(tokenizer):
+        # The tokenizer decodes a space after every special token, so the
+        # generated text carries spaces the template does not; the token
+        # form used to find a prefilled reasoning in the prompt has none.
+        return (
+            "<|channel|> analysis<|message|> ",
+            "<|end|>",
+            tuple(
+                tokenizer.encode(
+                    "<|channel|>analysis<|message|>", add_special_tokens=False
+                )
+            ),
+            (vocab["<|end|>"],),
+        )
+
     if "<|channel>" in vocab and "<channel|>" in vocab:
         think_start = "<|channel>thought"
         think_end = "<channel|>"
@@ -301,6 +319,17 @@ def _infer_thinking(tokenizer):
             tuple(tokenizer.encode(think_end, add_special_tokens=False)),
         )
 
+    # Text markers, for chat templates that write them without a vocab token.
+    if "<think>" in _chat_template_text(tokenizer):
+        think_start = "<think>"
+        think_end = "</think>"
+        return (
+            think_start,
+            think_end,
+            tuple(tokenizer.encode(think_start, add_special_tokens=False)),
+            tuple(tokenizer.encode(think_end, add_special_tokens=False)),
+        )
+
     return (None, None, None, None)
 
 
@@ -310,7 +339,34 @@ def _is_xtml_vocab(vocab):
     )
 
 
+def _chat_template_text(tokenizer) -> str:
+    """The Jinja chat template, or an empty string."""
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, dict):
+        template = template.get("default")
+    return template if isinstance(template, str) else ""
+
+
+def _is_llm_jp_harmony(tokenizer):
+    chat_template = tokenizer.chat_template
+    return (
+        isinstance(chat_template, str)
+        and "chat_format=llm-jp-harmony-v1" in chat_template
+    )
+
+
 def _infer_structural_markers(tokenizer):
+    if _is_llm_jp_harmony(tokenizer):
+        # Message headers. "<|message|> " includes the tokenizer's space so an
+        # intentional leading space in the body survives.
+        return (
+            "<|start|> assistant",
+            "<|channel|> final",
+            "<|channel|> commentary",
+            "<|message|> ",
+            "<|channel|> analysis<|message|><|end|>",
+            "<|end|>",
+        )
     if _is_xtml_vocab(tokenizer.get_vocab()):
         return (
             "<|open|>response<|sep|>",
@@ -332,6 +388,9 @@ def _infer_thinking_kwarg(tokenizer):
                 return "thinking", custom_renderer
         except (ValueError, TypeError):
             pass
+    template = _chat_template_text(tokenizer)
+    if " thinking is defined" in template and "enable_thinking" not in template:
+        return "thinking", custom_renderer
     return "enable_thinking", custom_renderer
 
 
@@ -351,8 +410,12 @@ class TokenizerWrapper:
         tool_call_start=None,
         tool_call_end=None,
         tool_parser=None,
+        response_format: Optional[Dict[str, Any]] = None,
     ):
         self._tokenizer = tokenizer
+        # A model's own answer format (chat_templates.<type>.RESPONSE_FORMAT):
+        # extra state machine transitions and the state an answer starts in.
+        self._response_format = response_format or {}
         # Built once, since building the token map is expensive.
         self._detokenizer = detokenizer_class(tokenizer)
         self._eos_token_ids = set(eos_token_ids or [])
@@ -390,7 +453,10 @@ class TokenizerWrapper:
         if self._thinking_kwarg != "enable_thinking" and "enable_thinking" in kwargs:
             kwargs[self._thinking_kwarg] = kwargs.pop("enable_thinking")
         if self._thinking_kwarg not in kwargs:
-            kwargs[self._thinking_kwarg] = self.has_thinking
+            # A reasoning effort of "off" turns thinking off: Qwen4's template
+            # refuses enable_thinking=true together with it.
+            off = kwargs.get("reasoning_effort") in ("off", "none")
+            kwargs[self._thinking_kwarg] = self.has_thinking and not off
 
         if self._chat_template is not None:
             out = self._chat_template(*args, **kwargs)
@@ -505,6 +571,14 @@ class TokenizerWrapper:
         return self._structural_markers
 
     @property
+    def response_transitions(self) -> Dict[str, List[Tuple[str, str]]]:
+        return self._response_format.get("transitions", {})
+
+    @property
+    def response_initial_state(self) -> Optional[str]:
+        return self._response_format.get("initial_state")
+
+    @property
     def tool_parser(self):
         return self._tool_parser
 
@@ -616,11 +690,29 @@ def _is_bpe_decoder(decoder):
     return isinstance(decoder, dict) and decoder.get("type", None) == "ByteLevel"
 
 
+def _has_byte_level_pretokenizer(tokenizer_content):
+    """Whether the vocabulary uses GPT-2-style byte markers (a ``ByteLevel``
+    pre-tokenizer, possibly in a ``Sequence``), which only
+    ``BPEStreamingDetokenizer`` decodes -- whatever the ``decoder`` says."""
+
+    def _is_byte_level(node):
+        return isinstance(node, dict) and node.get("type", None) == "ByteLevel"
+
+    pre_tokenizer = tokenizer_content.get("pre_tokenizer")
+    if _is_byte_level(pre_tokenizer):
+        return True
+    if isinstance(pre_tokenizer, dict) and pre_tokenizer.get("type") == "Sequence":
+        return any(_is_byte_level(p) for p in pre_tokenizer.get("pretokenizers", []))
+    return False
+
+
 def _infer_tool_parser(tokenizer):
     """Attempt to auto-infer a tool parser from the chat template or vocab."""
     chat_template = tokenizer.chat_template
     if isinstance(chat_template, str):
-        if "<minimax:tool_call>" in chat_template:
+        if _is_llm_jp_harmony(tokenizer):
+            return "llm_jp_harmony"
+        elif "<minimax:tool_call>" in chat_template:
             return "minimax_m2"
         elif "<|tool_call>" in chat_template and "<tool_call|>" in chat_template:
             return "gemma4"
@@ -642,8 +734,18 @@ def _infer_tool_parser(tokenizer):
             return "qwen3_coder"
         elif "<|tool_calls_section_begin|>" in chat_template:
             return "kimi_k2"
+        elif '<function name="' in chat_template and '<param name="' in chat_template:
+            return "minicpm5"
         elif "[TOOL_CALLS]" in chat_template:
             return "mistral"
+        elif "<｜DSML｜tool_calls>" in chat_template:
+            return "deepseek_dsml"
+        elif "<atem:function_calls>" in chat_template:
+            return "muse_spark"
+        elif "<|content_invoke_tool_json|>" in chat_template:
+            return "inkling2"
+        elif "<function_calls>" in chat_template:
+            return "olmo3"
         elif "<tool_call>" in chat_template and "tool_call.name" in chat_template:
             return "json_tools"
 
@@ -662,12 +764,15 @@ def load(
     model_path,
     tokenizer_config_extra: Optional[Dict[str, Any]] = None,
     eos_token_ids=None,
+    defaults: Optional[Dict[str, Any]] = None,
 ) -> TokenizerWrapper:
     """Load a huggingface tokenizer and try to infer the type of streaming
     detokenizer to use.
 
     Note, to use a fast streaming tokenizer, pass a local file path rather than
     a Hugging Face repo ID.
+
+    ``defaults`` are the model's settings for checkpoints without them.
     """
     detokenizer_class = NaiveStreamingDetokenizer
 
@@ -683,30 +788,92 @@ def load(
                 ) from e
 
         if "decoder" in tokenizer_content:
-            if _is_spm_decoder(tokenizer_content["decoder"]):
-                detokenizer_class = SPMStreamingDetokenizer
-            elif _is_spm_decoder_no_space(tokenizer_content["decoder"]):
-                detokenizer_class = partial(SPMStreamingDetokenizer, trim_space=False)
-            elif _is_bpe_decoder(tokenizer_content["decoder"]):
+            decoder = tokenizer_content["decoder"]
+            if _is_bpe_decoder(decoder) or _has_byte_level_pretokenizer(
+                tokenizer_content
+            ):
+                # A byte-level vocabulary needs the BPE detokenizer even with an
+                # SPM-style decoder (e.g. Mistral tekken v13): the SPM one would
+                # leave the byte-level space marker in the output.
                 detokenizer_class = BPEStreamingDetokenizer
+            elif _is_spm_decoder(decoder):
+                detokenizer_class = SPMStreamingDetokenizer
+            elif _is_spm_decoder_no_space(decoder):
+                detokenizer_class = partial(SPMStreamingDetokenizer, trim_space=False)
 
+    defaults = defaults or {}
+    if eos_token_ids is None:
+        eos_token_ids = defaults.get("eos_token_ids")
     if isinstance(eos_token_ids, int):
         eos_token_ids = [eos_token_ids]
 
     chat_template = None
+    response_format = None
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, **(tokenizer_config_extra or {})
-    )
+    tokenizer_config_extra = tokenizer_config_extra or {}
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, **tokenizer_config_extra)
+    # TODO: Remove this once transformers upstream adds DSV4
+    except (AttributeError, ValueError, KeyError, StrictDataclassError) as e:
+        if "config" in tokenizer_config_extra:
+            raise
+        from transformers import PretrainedConfig
+
+        stub_kwargs: Dict[str, Any] = {}
+        model_config_file = model_path / "config.json"
+        if model_config_file.exists():
+            try:
+                with open(model_config_file, "r") as f:
+                    raw = json.load(f)
+                for key in (
+                    "model_type",
+                    "max_position_embeddings",
+                    "vocab_size",
+                    "bos_token_id",
+                    "eos_token_id",
+                    "pad_token_id",
+                ):
+                    if key in raw:
+                        stub_kwargs[key] = raw[key]
+            except (OSError, JSONDecodeError):
+                pass
+
+        warnings.warn(
+            "Falling back to a generic tokenizer because Transformers does "
+            f"not recognize this model config yet: {e}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_path,
+            config=PretrainedConfig(**stub_kwargs),
+            **tokenizer_config_extra,
+        )
+
+    # The streaming detokenizers (SPM/BPE) need a ``vocab`` mapping. Custom
+    # tokenizers (e.g. via ``trust_remote_code``) often expose only ``get_vocab``;
+    # fall back to the correct-by-construction Naive detokenizer instead of
+    # crashing on the missing ``.vocab``.
+    if detokenizer_class is not NaiveStreamingDetokenizer and not hasattr(
+        tokenizer, "vocab"
+    ):
+        detokenizer_class = NaiveStreamingDetokenizer
 
     tokenizer_config = tokenizer.init_kwargs
 
-    if chat_template_type := tokenizer_config.get("chat_template_type", False):
-        chat_template = importlib.import_module(
-            f"mlx_lm.chat_templates.{chat_template_type}"
-        ).apply_chat_template
+    chat_template_type = tokenizer_config.get(
+        "chat_template_type", defaults.get("chat_template_type")
+    )
+    if chat_template_type:
+        module = importlib.import_module(f"mlx_lm.chat_templates.{chat_template_type}")
+        # A template in the checkpoint replaces only the default template.
+        if "chat_template_type" in tokenizer_config or tokenizer.chat_template is None:
+            chat_template = getattr(module, "apply_chat_template", None)
+        response_format = getattr(module, "RESPONSE_FORMAT", None)
 
-    tool_parser_type = tokenizer_config.get("tool_parser_type")
+    tool_parser_type = tokenizer_config.get(
+        "tool_parser_type", defaults.get("tool_parser_type")
+    )
     if tool_parser_type is None:
         tool_parser_type = _infer_tool_parser(tokenizer)
 
@@ -729,6 +896,7 @@ def load(
         tool_parser=tool_parser,
         tool_call_start=tool_call_start,
         tool_call_end=tool_call_end,
+        response_format=response_format,
     )
 
 

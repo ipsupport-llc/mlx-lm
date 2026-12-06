@@ -58,6 +58,26 @@ class TestSampleUtils(unittest.TestCase):
             actual_probs.tolist(), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
         )
 
+    def test_apply_top_p_keeps_top_token_at_tiny_thresholds(self):
+        probs = mx.array([0.9, 0.0, 0.0, 0.1])[None]
+        logits = mx.log(probs)
+        for top_p in (1e-8, 1e-6, 1e-4):
+            actual_probs = mx.softmax(apply_top_p(logits, top_p).squeeze())
+            self.assertEqual(actual_probs.tolist(), [1.0, 0.0, 0.0, 0.0])
+
+        mx.random.seed(0)
+        logits = mx.random.normal((2, 4096)) * 3
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            x = logprobs.astype(dtype)
+            for top_p in (1e-8, 1e-4, 1e-3):
+                filtered = apply_top_p(x, top_p)
+                kept = (filtered > -float("inf")).sum(axis=-1)
+                self.assertTrue((kept > 0).all().item())
+                self.assertEqual(
+                    filtered.max(axis=-1).tolist(), x.max(axis=-1).tolist()
+                )
+
     def test_apply_min_p(self):
         probs = mx.array([0.9, 0.0, 0.0, 0.1])[None]
         logits = mx.log(probs)
@@ -122,6 +142,29 @@ class TestSampleUtils(unittest.TestCase):
         self.assertEqual(
             actual_probs.tolist(), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
         )
+
+    def test_apply_xtc_survives_an_invalid_argument(self):
+        """A rejected argument must not disable XTC for the rest of the process.
+
+        The validation used to run inside the `mx.compile`d body. Raising there
+        aborts the trace while `mx.random.state` is captured as an output, and
+        `_apply_xtc` is the only sampler that reads that state -- so every later
+        call failed with "[eval] Attempting to eval an array without a
+        primitive" until the process restarted.
+        """
+        logits = mx.log(mx.array([[0.1, 0.2, 0.3, 0.4]]))
+
+        mx.eval(apply_xtc(logits, 1.0, 0.1, []))
+
+        with self.assertRaises(ValueError):
+            mx.eval(apply_xtc(logits, 1.0, 0.9, []))
+        with self.assertRaises(ValueError):
+            mx.eval(apply_xtc(logits, 1.5, 0.1, []))
+
+        # the sampler still works afterwards
+        out = apply_xtc(logits, 1.0, 0.1, [])
+        mx.eval(out)
+        self.assertEqual(out.shape, logits.shape)
 
     def test_apply_xtc(self):
         # Test the threshold

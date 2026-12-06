@@ -24,11 +24,11 @@ from .models.cache import (
     QuantizedRotatingKVCache,
     RotatingKVCache,
     TokenBuffer,
-    can_trim_prompt_cache,
     fit_group_size,
     load_prompt_cache,
     make_prompt_cache,
     quantized_head_dims,
+    stays_trimmable,
     trim_prompt_cache,
 )
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
@@ -317,6 +317,7 @@ class PrefillBudget:
     min_step: int = MIN_PREFILL_STEP
     score_bytes: int = DEFAULT_PREFILL_SCORE_BYTES
 
+
 # Head dims mx.fast.scaled_dot_product_attention runs fused (no scores array)
 # for a prefill chunk (query length > 8), MLX 0.32. 192 and 256 are sent to
 # the unfused path in most cases.
@@ -415,9 +416,14 @@ def make_prefill_step(
 
 
 def _cache_offset(cache) -> int:
-    return next(
-        (c.offset for c in cache if getattr(c, "offset", None) is not None), 0
-    )
+    for c in cache:
+        if getattr(c, "offset", None) is not None:
+            return c.offset
+        # A layer's caches together (Qwen4: attention keys, indexer keys).
+        for inner in getattr(c, "caches", ()):
+            if getattr(inner, "offset", None) is not None:
+                return inner.offset
+    return 0
 
 
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
@@ -576,7 +582,11 @@ def generate_step(
             n_to_process = min(step, remaining)
             if chunk_size is not None:
                 n_to_process = max(
-                    1, min(chunk_size(cached + prompt_processed_tokens, n_to_process), remaining)
+                    1,
+                    min(
+                        chunk_size(cached + prompt_processed_tokens, n_to_process),
+                        remaining,
+                    ),
                 )
             processed = prompt[:n_to_process]
             _model_call(
@@ -684,10 +694,32 @@ def speculative_generate_step(
         model_cache = prompt_cache[:n_main]
         draft_cache = prompt_cache[n_main:]
 
-    if not can_trim_prompt_cache(model_cache):
-        types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+    if not stays_trimmable(model_cache):
+        # A sliding-window cache is trimmable now (at the start of
+        # generation, with an empty/short prompt) but silently stops being
+        # trimmable once its window fills -- trim_prompt_cache's rejected-
+        # draft rewind would then no-op instead of erroring, corrupting
+        # generation past that point. Refuse up front instead.
+        def leaves(cs):
+            for c in cs:
+                if c is None:
+                    continue
+                if hasattr(c, "caches"):  # CacheList
+                    yield from leaves(c.caches)
+                else:
+                    yield c
+
+        rotating = {
+            type(c).__name__
+            for c in leaves(model_cache)
+            if isinstance(c, (RotatingKVCache, QuantizedRotatingKVCache))
+        }
+        types = rotating or {
+            type(c).__name__ for c in leaves(model_cache) if not c.is_trimmable()
+        }
         raise ValueError(
-            f"Speculative decoding requires a trimmable prompt cache " f"(got {types})."
+            "Speculative decoding requires a prompt cache that stays "
+            f"trimmable at any length (got {types})."
         )
 
     sampler = sampler or greedy_sampler
@@ -1023,6 +1055,7 @@ def nemotron_h_mtp_generate_step(
                 quantize_cache_fn(model_cache)
                 mx.eval([c.state for c in model_cache if c is not None])
 
+
 def _mtp_language_model(model: nn.Module) -> Optional[nn.Module]:
     """The language model whose MTP head mtp_generate_step drafts with
     (Qwen3.5 / 3.5-MoE, a VL checkpoint's or a text-only one), or None."""
@@ -1124,6 +1157,10 @@ def mtp_generate_step(
     those samples, then emits the backbone's sample right after it. Every
     emitted token is the backbone's own sample, so the output distribution
     is exactly plain decoding's (greedy: the same tokens), with any sampler.
+    With a sampler that has a fixed distribution (temperature, top-p/k,
+    min-p; no XTC) the drafts are sampled from the head's distribution and
+    accepted as in speculative sampling: same output distribution, more
+    drafts kept.
 
     The rejected drafts are rolled back: attention caches trim, the
     GatedDeltaNet states are recomputed over the kept tokens from what the
@@ -1148,6 +1185,12 @@ def mtp_generate_step(
         raise ValueError("mtp_generate_step supports a single sequence only.")
 
     sampler = sampler or greedy_sampler
+    # A sampler with a fixed distribution (no XTC): speculative sampling --
+    # drafts drawn from the head's distribution, kept with probability
+    # min(1, p/q), a rejected one replaced from max(0, p - q). The output
+    # distribution is plain sampling's; more drafts are kept than when they
+    # must equal the backbone's own sample.
+    distribution = getattr(sampler, "distribution", None)
     # The caller's own list (the server stores it after the request).
     cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
     mtp_cache = lm.make_mtp_cache()
@@ -1171,7 +1214,9 @@ def mtp_generate_step(
         if rows_together or logprobs.ndim == 1 or logprobs.shape[0] == 1:
             return sampler(logprobs), logprobs
         return (
-            mx.concatenate([sampler(logprobs[i : i + 1]) for i in range(logprobs.shape[0])]),
+            mx.concatenate(
+                [sampler(logprobs[i : i + 1]) for i in range(logprobs.shape[0])]
+            ),
             logprobs,
         )
 
@@ -1209,7 +1254,9 @@ def mtp_generate_step(
             n = min(step, total - done - 1)
             h = lm.backbone(prompt[done : done + n][None], cache=cache)
             quantize_cache_fn(cache)
-            hs = h[:, :-1] if prev is None else mx.concatenate([prev, h[:, :-1]], axis=1)
+            hs = (
+                h[:, :-1] if prev is None else mx.concatenate([prev, h[:, :-1]], axis=1)
+            )
             _feed_head(hs, prompt[done + (prev is None) : done + n][None])
             prev = h[:, -1:]
             mx.eval([c.state for c in cache] + [c.state for c in mtp_cache])
@@ -1250,7 +1297,7 @@ def mtp_generate_step(
             started = time.perf_counter()
             fixup = None  # mid-iteration: cache state not well defined
             with mx.stream(stream):
-                drafts = []
+                drafts, draft_q = [], []
                 if k > 0:
                     hs, ts = hidden, tok.reshape(1, 1)
                     if pending_h is not None:
@@ -1259,7 +1306,16 @@ def mtp_generate_step(
                     for _ in range(k):
                         logits, h = lm.mtp_step(hs, ts, mtp_cache)
                         quantize_cache_fn(mtp_cache)
-                        d = mx.argmax(logits[:, -1, :], axis=-1).reshape(1, 1)
+                        if distribution is None:
+                            d = mx.argmax(logits[:, -1, :], axis=-1).reshape(1, 1)
+                        else:
+                            # In float32: the ratios and the residual need it.
+                            last = logits[:, -1, :].astype(mx.float32)
+                            q = distribution(
+                                last - mx.logsumexp(last, axis=-1, keepdims=True)
+                            )
+                            draft_q.append(q)
+                            d = mx.random.categorical(q).reshape(1, 1)
                         drafts.append(d)
                         hs, ts = h[:, -1:], d
                 # Quantized here, on the accepted tokens only (like plain
@@ -1269,18 +1325,54 @@ def mtp_generate_step(
                 block = mx.concatenate([tok.reshape(1, 1)] + drafts, axis=1)
                 sink = []
                 hid = lm.backbone(block, cache=cache, ssm_sink=sink)
-                toks, lps = _sample(lm.logits_from_backbone(hid[0]))
+                if draft_q:
+                    # The sampler's distribution, worked out once: the
+                    # backbone's tokens are drawn from it and the drafts
+                    # judged against it.
+                    logits = lm.logits_from_backbone(hid[0]).astype(mx.float32)
+                    lps = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                    p_all = distribution(lps)
+                    toks = mx.random.categorical(p_all)
+                else:
+                    toks, lps = _sample(lm.logits_from_backbone(hid[0]))
                 draft_ids = (
                     mx.concatenate(drafts, axis=1)[0]
                     if drafts
                     else mx.array([], mx.uint32)
                 )
-                mx.eval(toks, lps, draft_ids)
+                accept = replace = None
+                if draft_q:
+                    p = p_all[:k]
+                    q = mx.concatenate(draft_q, axis=0)
+                    idx = draft_ids[:, None].astype(mx.int32)
+                    log_ratio = (
+                        mx.take_along_axis(p, idx, axis=-1)
+                        - mx.take_along_axis(q, idx, axis=-1)
+                    )[:, 0]
+                    accept = mx.log(mx.random.uniform(shape=(k,))) < log_ratio
+                    # Where a draft is rejected the token comes from max(0, p - q).
+                    residual = mx.maximum(mx.exp(p) - mx.exp(q), 0)
+                    # No residual mass left (rounding): p itself.
+                    empty = residual.sum(axis=-1, keepdims=True) <= 0
+                    replace = mx.random.categorical(
+                        mx.where(empty, p, mx.log(residual))
+                    )
+                    mx.eval(toks, lps, draft_ids, accept, replace)
+                else:
+                    mx.eval(toks, lps, draft_ids)
             toks_l = toks.tolist()
             draft_l = draft_ids.tolist()
             n_acc = 0
-            while n_acc < k and draft_l[n_acc] == toks_l[n_acc]:
-                n_acc += 1
+            if accept is not None:
+                accept_l = accept.tolist()
+                while n_acc < k and accept_l[n_acc]:
+                    n_acc += 1
+                if n_acc < k:
+                    toks_l[n_acc] = replace[n_acc].item()
+                    toks = mx.array(toks_l, dtype=toks.dtype)
+            else:
+                while n_acc < k and draft_l[n_acc] == toks_l[n_acc]:
+                    n_acc += 1
             if lengths:
                 lengths.update(k, n_acc, time.perf_counter() - started)
 
@@ -1310,7 +1402,7 @@ def mtp_generate_step(
             for i in range(n_acc):
                 # Stopping here keeps tok + the first i + 1 drafts.
                 fixup = ("keep", sink, i + 2, n_acc + 1)
-                yield toks_l[i], lps[i], True
+                yield draft_l[i], lps[i], True
                 n_out += 1
                 if n_out >= limit:
                     return
@@ -1327,6 +1419,141 @@ def mtp_generate_step(
                     quantize_cache_fn(cache)
                     lm.backbone(fixup[1].reshape(1, 1), cache=cache)
                 quantize_cache_fn(cache)
+                mx.eval([c.state for c in cache])
+
+
+def _has_dspark(model: nn.Module) -> bool:
+    return "dspark" in model and hasattr(model, "forward_features")
+
+
+def dspark_generate_step(
+    prompt: mx.array,
+    model: nn.Module,
+    *,
+    num_draft_tokens: Optional[int] = None,
+    adaptive: bool = True,
+    max_tokens: int = 256,
+    sampler: Optional[Sampler] = None,
+    prompt_cache: Optional[Any] = None,
+    prefill_step_size: int = 2048,
+    prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
+    stream: mx.Stream | mx.ThreadLocalStream = generation_stream,
+) -> Generator[Tuple[int, mx.array, bool], None, None]:
+    """Speculative decoding with the model's DSpark draft (Inkling 2).
+
+    The draft proposes up to ``block_size - 1`` tokens in one pass (``adaptive``:
+    as many as DraftLength expects to be fastest); the model runs once over
+    ``[last token, drafts...]``, samples its own token at every position and
+    accepts the longest prefix of drafts equal to those samples, then emits
+    its sample right after it. Every emitted token is the model's own sample:
+    the output is plain decoding's, with any sampler. The rejected tokens are
+    rolled back exactly (rollback_speculative_cache).
+
+    The draft's context holds the model's features of every committed
+    position of this call (a reused prompt cache's prefix is not in it: the
+    drafts are then worse, the output the same).
+
+    Single sequence only; no logits processors, KV quantization or input
+    embeddings (stream_generate falls back to plain decoding for those).
+
+    Yields:
+        Tuple[int, mx.array, bool]: (token, log-probabilities, from_draft).
+    """
+    if prompt.ndim != 1:
+        raise ValueError("dspark_generate_step supports a single sequence only.")
+    sampler = sampler or greedy_sampler
+    max_drafts = model.dspark.block_size - 1
+    if num_draft_tokens is not None:
+        max_drafts = max(0, min(max_drafts, num_draft_tokens))
+    cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
+    draft_cache = model.dspark.make_cache()
+    if prompt_progress_callback is None:
+        prompt_progress_callback = lambda *_: None
+
+    def _sample(logits):
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        if logprobs.shape[0] == 1 or sampler is greedy_sampler:
+            return sampler(logprobs), logprobs
+        rows = [sampler(logprobs[i : i + 1]) for i in range(logprobs.shape[0])]
+        return mx.concatenate(rows), logprobs
+
+    total = len(prompt)
+    position = _cache_offset(cache)
+    with mx.stream(stream):
+        done = 0
+        prompt_progress_callback(0, total)
+        while done < total:
+            n = min(prefill_step_size, total - done)
+            logits, features = model.forward_features(
+                prompt[done : done + n][None], cache
+            )
+            model.dspark.add_context(features, position + done, draft_cache)
+            mx.eval([c.state for c in cache] + [c.state for c in draft_cache])
+            done += n
+            prompt_progress_callback(done, total)
+            mx.clear_cache()
+        tok, logprobs = _sample(logits[:, -1])
+        last = features[:, -1]
+        position += total
+        mx.eval(tok, logprobs, last)
+
+    # On exit the cache holds exactly prompt + every token yielded so far, as
+    # plain generate_step leaves it: the last yielded token is fed, or the
+    # accepted drafts after the stop are rolled back.
+    fixup = ("feed", tok)
+    n_out = 1
+    try:
+        yield tok.item(), logprobs.squeeze(0), False
+        limit = max_tokens if max_tokens >= 0 else float("inf")
+        lengths = DraftLength(max_drafts) if adaptive else None
+        while n_out < limit:
+            k = lengths.choose() if lengths else max_drafts
+            k = int(min(k, limit - n_out))
+            started = time.perf_counter()
+            fixup = None  # mid-iteration: cache state not well defined
+            with mx.stream(stream):
+                if k > 0:
+                    drafts = model.draft(tok, position, last, draft_cache, k)
+                    block = mx.concatenate([tok.reshape(1, 1), drafts], axis=1)
+                else:
+                    drafts = mx.array([[]], mx.uint32)
+                    block = tok.reshape(1, 1)
+                model.record_conv_windows(cache, True)
+                logits, features = model.forward_features(block, cache, all_logits=True)
+                model.record_conv_windows(cache, False)
+                toks, lps = _sample(logits[0])
+                mx.eval(toks, lps, drafts, features)
+            toks_l, draft_l = toks.tolist(), drafts[0].tolist()
+            n_acc = 0
+            while n_acc < k and draft_l[n_acc] == toks_l[n_acc]:
+                n_acc += 1
+            if lengths:
+                lengths.update(k, n_acc, time.perf_counter() - started)
+            with mx.stream(stream):
+                model.rollback_speculative_cache(cache, n_acc + 1, k + 1)
+                model.dspark.add_context(
+                    features[:, : n_acc + 1], position, draft_cache
+                )
+                last = features[:, n_acc]
+            position += n_acc + 1
+            tok = toks[n_acc]
+            for i in range(n_acc):
+                # Stopping here keeps the anchor and the first i + 1 drafts.
+                fixup = ("keep", i + 2, n_acc + 1)
+                yield draft_l[i], lps[i], True
+                n_out += 1
+                if n_out >= limit:
+                    return
+            fixup = ("feed", tok)
+            yield toks_l[n_acc], lps[n_acc], False
+            n_out += 1
+    finally:
+        if fixup is not None:
+            with mx.stream(stream):
+                if fixup[0] == "keep":
+                    model.rollback_speculative_cache(cache, fixup[1], fixup[2])
+                else:
+                    model(fixup[1].reshape(1, 1), cache=cache)
                 mx.eval([c.state for c in cache])
 
 
@@ -1587,6 +1814,7 @@ def gemma4_mtp_generate_step(
                     quantize_cache_fn(cache)
                     mx.eval([c.state for c in cache])
 
+
 def stream_generate(
     model: nn.Module,
     tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
@@ -1650,8 +1878,19 @@ def stream_generate(
         # docstring for why rollback needs no quantization-aware branch).
         # A Qwen3.5 MTP head: any sampler (the drafts are checked against
         # the backbone's own samples).
+        # An Inkling 2 DSpark draft: any sampler, as the MTP head.
+        use_dspark = (
+            _has_dspark(model)
+            and num_head_drafts != 0
+            and prompt.ndim == 1
+            and not kwargs.get("logits_processors")
+            and kwargs.get("max_kv_size") is None
+            and kwargs.get("input_embeddings") is None
+            and kwargs.get("kv_bits") is None
+        )
         use_head = (
-            _mtp_language_model(model) is not None
+            not use_dspark
+            and _mtp_language_model(model) is not None
             and num_head_drafts != 0
             and prompt.ndim == 1
             and not kwargs.get("logits_processors")
@@ -1667,7 +1906,19 @@ def stream_generate(
             and kwargs.get("max_kv_size") is None
             and kwargs.get("input_embeddings") is None
         )
-        if use_head:
+        if use_dspark:
+            token_generator = dspark_generate_step(
+                prompt,
+                model,
+                num_draft_tokens=num_head_drafts,
+                max_tokens=kwargs["max_tokens"],
+                sampler=kwargs.get("sampler"),
+                prompt_cache=kwargs.get("prompt_cache"),
+                prefill_step_size=kwargs.get("prefill_step_size", 2048),
+                prompt_progress_callback=kwargs.get("prompt_progress_callback"),
+                stream=stream,
+            )
+        elif use_head:
             token_generator = mtp_generate_step(
                 prompt,
                 model,
@@ -1877,10 +2128,15 @@ def _batch_layers(cache, kv_bits, kv_group_size):
         elif isinstance(layer, QuantizedKVCache):
             if kv_bits is None:
                 layer = layer.to_unquantized()
-            elif (layer.group_size, layer.bits) != (fit_group_size(kv_group_size, *quantized_head_dims(layer)), kv_bits):
+            elif (layer.group_size, layer.bits) != (
+                fit_group_size(kv_group_size, *quantized_head_dims(layer)),
+                kv_bits,
+            ):
                 # Not what the batch quantizes to (its size fitted to these
                 # heads, as the layer's was): quantized again.
-                layer = layer.to_unquantized().to_quantized(group_size=kv_group_size, bits=kv_bits)
+                layer = layer.to_unquantized().to_quantized(
+                    group_size=kv_group_size, bits=kv_bits
+                )
         elif isinstance(layer, QuantizedRotatingKVCache):
             layer = layer.to_unquantized()
         out.append(layer)
@@ -1993,6 +2249,12 @@ class StopSequences:
             self._node = node
             return node.get("__match__") is not None
 
+        @property
+        def matched(self) -> Optional[Tuple[int, ...]]:
+            """The stop sequence completed at the current position, if any."""
+            match = self._node.get("__match__")
+            return match[0] if match is not None else None
+
     def __init__(self, stop_sequences: Optional[Sequence[Sequence[int]]] = None):
         self._root = _build_trie(stop_sequences) if stop_sequences else {}
 
@@ -2039,21 +2301,23 @@ class TextStateMachine:
         return (initial, self._states[initial][0], self._states, "")
 
     @staticmethod
-    def step(state, text):
+    def split(state, text):
         """Consume a chunk of decoded text.
 
-        Returns (new_state, emittable_text, current_state_name) where
-        emittable_text is the text safe to show (control sequences stripped,
-        possible partial matches held back in the buffer).
+        Returns (new_state, segments) with one (state_name, text) per state
+        passed. Control sequences are stripped and possible partial matches
+        held back in the buffer. The last segment is the current state.
         """
         s, n, states, buf = state
+        # n has already read the buffer.
+        start = len(buf)
         buf += text
         trie = states[s][0]
-        emittable = ""
-        # buf[:consumed] has been emitted or discarded; buf[consumed:] pending.
-        consumed = 0
+        segments = []
+        # buf[begin:consumed] is safe text of state s; buf[consumed:] pending.
+        begin = consumed = 0
 
-        for i in range(len(buf)):
+        for i in range(start, len(buf)):
             ch = buf[i]
             while ch not in n and n is not trie:
                 n = n["__fail__"]
@@ -2062,20 +2326,26 @@ class TextStateMachine:
 
             match = n.get("__match__")
             if match is not None:
-                match_start = i + 1 - len(match[0])
-                emittable += buf[consumed:match_start]
-                consumed = i + 1
+                segments.append((s, buf[begin : i + 1 - len(match[0])]))
+                begin = consumed = i + 1
                 s = states[s][1][match[1]]
                 if s is None:
-                    return (s, None, states, buf[consumed:]), emittable, s
+                    segments.append((s, ""))
+                    return (s, None, states, buf[consumed:]), segments
                 trie = states[s][0]
                 n = trie
             elif n is trie:
                 # At the root: no partial match in progress, everything is safe.
-                emittable += buf[consumed : i + 1]
                 consumed = i + 1
 
-        return (s, n, states, buf[consumed:]), emittable, s
+        segments.append((s, buf[begin:consumed]))
+        return (s, n, states, buf[consumed:]), segments
+
+    @staticmethod
+    def step(state, text):
+        """As split, but returns (new_state, emittable_text, current_state_name)."""
+        state, segments = TextStateMachine.split(state, text)
+        return state, "".join(t for _, t in segments), state[0]
 
     @staticmethod
     def flush(state):
@@ -2114,8 +2384,14 @@ def make_text_state_machine(tokenizer, stop_words=None):
         )
         transitions["reasoning"] = [(tokenizer.think_end, "normal")]
 
+    response_transitions = getattr(tokenizer, "response_transitions", {})
     if tokenizer.has_tool_calling:
-        transitions.setdefault("normal", []).append((tokenizer.tool_call_start, "tool"))
+        # A response format that goes to "tool" decides where calls start.
+        targets = {dst for edges in response_transitions.values() for _, dst in edges}
+        if "tool" not in targets:
+            transitions.setdefault("normal", []).append(
+                (tokenizer.tool_call_start, "tool")
+            )
         if tokenizer.has_thinking:
             transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
         transitions["tool"] = (
@@ -2125,6 +2401,9 @@ def make_text_state_machine(tokenizer, stop_words=None):
     if tokenizer.structural_markers:
         for w in tokenizer.structural_markers:
             transitions.setdefault("normal", []).append((w, "normal"))
+
+    for state_name, edges in response_transitions.items():
+        transitions.setdefault(state_name, []).extend(edges)
 
     if stop_words:
         for state_name in set(transitions) | {"normal"}:
@@ -2356,6 +2635,8 @@ class GenerationBatch:
         finish_reason: Optional[str]
         prompt_cache: Optional[List[Any]]
         all_tokens: Optional[List[int]]
+        # The stop sequence that matched, when finish_reason == "stop".
+        match_sequence: Optional[Tuple[int, ...]] = None
 
     def __init__(
         self,
@@ -2477,7 +2758,19 @@ class GenerationBatch:
         # asynchronously
         self._next_tokens = sampled
         self._next_logprobs = list(logprobs)
-        mx.async_eval(self._next_tokens, self._next_logprobs, token_context)
+        # Materialize the cache writes each step, not just the token/logprob
+        # outputs. The prompt (prefill) loop already evals the cache state per
+        # chunk; the decode loop did not, so the lazy cache-write graph (KV
+        # appends plus any recurrent/conv state updates) accumulated a
+        # generation of live Metal buffers per step and eventually hit the
+        # backend's resource limit after a few thousand generated tokens.
+        # Including the cache state here keeps the live-buffer count flat.
+        mx.async_eval(
+            self._next_tokens,
+            self._next_logprobs,
+            token_context,
+            [c.state for c in self.prompt_cache],
+        )
 
         # Eval the current tokens and current logprobs. After that also add
         # them to self.tokens so that it always represents the tokens contained
@@ -2532,8 +2825,10 @@ class GenerationBatch:
             if self._num_tokens[i] >= self.max_tokens[i]:
                 finish_reason = "length"
 
+            match_sequence = None
             if self._matchers[i].advance(tokens[i]):
                 finish_reason = "stop"
+                match_sequence = self._matchers[i].matched
 
             if finish_reason is not None:
                 responses.append(
@@ -2544,6 +2839,7 @@ class GenerationBatch:
                         finish_reason=finish_reason,
                         prompt_cache=self.extract_cache(i),
                         all_tokens=self.tokens[i],
+                        match_sequence=match_sequence,
                     )
                 )
             else:
@@ -2650,13 +2946,23 @@ class BatchGenerator:
         return self._stream
 
     def close(self):
-        if self._old_wired_limit is not None:
+        if self._old_wired_limit is None:
+            return
+        old = self._old_wired_limit
+        self._old_wired_limit = None
+        try:
             mx.synchronize(self._stream)
-            mx.set_wired_limit(self._old_wired_limit)
-            self._old_wired_limit = None
+            mx.set_wired_limit(old)
+        except RuntimeError:
+            # GC / another thread does not own this GPU stream. Dropping the
+            # restore is better than raising from a finalizer.
+            pass
 
     def __del__(self):
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @contextlib.contextmanager
     def stats(self):
@@ -2828,6 +3134,32 @@ class BatchGenerator:
         total += sum(c.nbytes for c in self._prompt_batch.prompt_cache)
         total += sum(c.nbytes for c in self._generation_batch.prompt_cache)
         return total
+
+    @property
+    def estimated_prompt_cache_nbytes(self):
+        """prompt_cache_nbytes plus the KV the waiting prompts will allocate
+        (they hold no arrays yet), at the per-token cost of the batch caches."""
+        pending = sum(len(s) for p in self._unprocessed_sequences for s in p[1])
+
+        def growth(cache):
+            # The bytes `pending` more tokens add to one layer's cache.
+            if hasattr(cache, "caches"):  # CacheList
+                return sum(growth(c) for c in cache.caches)
+            keys = getattr(cache, "keys", None)
+            # Quantized caches keep (packed, scales, biases).
+            keys = keys[0] if isinstance(keys, (tuple, list)) else keys
+            if keys is None or keys.ndim != 4 or keys.shape[0] * keys.shape[2] == 0:
+                return 0
+            tokens = pending
+            # A rotating cache keeps at most its window.
+            if getattr(cache, "max_size", None):
+                tokens = min(tokens, cache.max_size)
+            return cache.nbytes / (keys.shape[0] * keys.shape[2]) * tokens
+
+        # Both batches hold the same layers: one estimate, the larger.
+        batches = (self._prompt_batch.prompt_cache, self._generation_batch.prompt_cache)
+        extra = max(sum(growth(c) for c in caches) for caches in batches)
+        return self.prompt_cache_nbytes + int(extra)
 
     def _make_batch(self, n: int):
         uids = []
@@ -3101,7 +3433,12 @@ def main():
                 raise ValueError(
                     "--kv-bits does not match the kv cache loaded from --prompt-cache-file."
                 )
-            if fit_group_size(args.kv_group_size, *quantized_head_dims(prompt_cache[0])) != prompt_cache[0].group_size:
+            if (
+                fit_group_size(
+                    args.kv_group_size, *quantized_head_dims(prompt_cache[0])
+                )
+                != prompt_cache[0].group_size
+            ):
                 raise ValueError(
                     "--kv-group-size does not match the kv cache loaded from --prompt-cache-file."
                 )

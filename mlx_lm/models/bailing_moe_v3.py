@@ -16,9 +16,9 @@ from .base import (
     scaled_dot_product_attention,
 )
 from .cache import ArraysCache, KVCache
-from .gated_delta import gated_delta_update
-from .mla import MultiLinear
-from .rope_utils import initialize_rope
+from .gated_delta import gated_delta_update, normalize_qk
+from .mla import MultiLinear, latent_length, max_absorbed_queries
+from .rope_utils import apply_yarn_mscale, initialize_rope
 from .switch_layers import SwitchGLU
 
 
@@ -73,16 +73,6 @@ def _is_mtp_weight(key: str, num_hidden_layers: int) -> bool:
         return False
     layer_index = key[len(prefix) :].split(".", 1)[0]
     return layer_index.isdigit() and int(layer_index) >= num_hidden_layers
-
-
-def _normalize_kda_qk(
-    q: mx.array, k: mx.array, head_dim: int
-) -> tuple[mx.array, mx.array]:
-    inv_scale = head_dim**-0.5
-    eps = 1e-6 / head_dim
-    q = (inv_scale**2) * mx.fast.rms_norm(q, None, eps)
-    k = inv_scale * mx.fast.rms_norm(k, None, eps)
-    return q, k
 
 
 class BailingMLP(nn.Module):
@@ -178,6 +168,7 @@ class BailingMLA(nn.Module):
         self.qk_head_dim = args.qk_nope_head_dim + args.qk_rope_head_dim
         self.v_head_dim = args.v_head_dim
         self.scale = self.qk_head_dim**-0.5
+        self.scale = apply_yarn_mscale(self.scale, args.rope_scaling)
 
         if self.q_lora_rank is None:
             self.q_proj = nn.Linear(
@@ -199,6 +190,11 @@ class BailingMLA(nn.Module):
             bias=False,
         )
         self.kv_a_layernorm = nn.RMSNorm(args.kv_lora_rank, eps=args.rms_norm_eps)
+        self._absorbed_dims = (
+            self.kv_lora_rank,
+            self.qk_nope_head_dim,
+            self.v_head_dim,
+        )
         self.embed_q = MultiLinear(
             args.qk_nope_head_dim, args.kv_lora_rank, args.num_attention_heads
         )
@@ -216,7 +212,8 @@ class BailingMLA(nn.Module):
         self.rope = initialize_rope(
             args.qk_rope_head_dim,
             base=args.rope_theta,
-            traditional=False,
+            # rope_interleave rotates consecutive pairs, which is traditional=True.
+            traditional=True,
             scaling_config=args.rope_scaling,
             max_position_embeddings=args.max_position_embeddings,
         )
@@ -260,7 +257,10 @@ class BailingMLA(nn.Module):
                 mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
             )
 
-        if length == 1:
+        absorbed = length == 1 or length <= max_absorbed_queries(
+            *self._absorbed_dims, latent_length(kv_latent)
+        )
+        if absorbed:
             q_nope = self.embed_q(q_nope)
             keys = values = kv_latent
         else:
@@ -275,7 +275,7 @@ class BailingMLA(nn.Module):
             scale=self.scale,
             mask=pe_scores,
         )
-        if length == 1:
+        if absorbed:
             output = self.unembed_out(output)
 
         output = output.transpose(0, 2, 1, 3)
@@ -372,7 +372,7 @@ class BailingKDA(nn.Module):
         k = k.reshape(batch, length, self.num_heads, self.head_dim)
         v = v.reshape(batch, length, self.num_heads, self.head_dim)
 
-        q, k = _normalize_kda_qk(q, k, self.head_dim)
+        q, k = normalize_qk(q, k, inv_scale=self.head_dim**-0.5, eps=1e-6)
 
         raw_gate = self.f_proj(x).reshape(batch, length, self.num_heads, self.head_dim)
         state = None if cache is None else cache[3]

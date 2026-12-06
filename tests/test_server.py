@@ -1,20 +1,29 @@
 # Copyright © 2024 Apple Inc.
 
 import http
+import http.client
 import io
 import json
-import threading
 import sys
+import tempfile
+import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from queue import Queue
 from unittest import mock
 
 import mlx.core as mx
 import requests
+from huggingface_hub.errors import CacheNotFound
 
-from mlx_lm.generate import TextStateMachine, generate_step, maybe_quantize_kv_cache
+from mlx_lm.generate import (
+    TextStateMachine,
+    generate_step,
+    make_text_state_machine,
+    maybe_quantize_kv_cache,
+)
 from mlx_lm.models.cache import (
     CacheList,
     KVCache,
@@ -28,11 +37,15 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.server import (
     APIHandler,
     GenerationContext,
+    LogitsProcessorArguments,
     LRUPromptCache,
+    Response,
     ResponseGenerator,
     SamplingArguments,
     ToolCallFormatter,
+    _make_logits_processors,
     _make_sampler,
+    _max_model_len,
     checkpoint_room,
 )
 from mlx_lm.tool_parsers import pythonic
@@ -42,7 +55,8 @@ from mlx_lm.utils import load
 class DummyModelProvider:
     def __init__(self, with_draft=False, kv_bits=None, quantized_kv_start=0):
         HF_MODEL_PATH = "mlx-community/Qwen1.5-0.5B-Chat-4bit"
-        self.model, self.tokenizer = load(HF_MODEL_PATH)
+        self.model, self.tokenizer, config = load(HF_MODEL_PATH, return_config=True)
+        self.max_model_len = _max_model_len(config)
         self.model_key = (HF_MODEL_PATH, None)
         self.is_batchable = True
 
@@ -72,6 +86,7 @@ class DummyModelProvider:
                 "prompt_cache_size": 10,
                 "prompt_cache_bytes": 1 << 63,
                 "prompt_cache_total_bytes": None,
+                "generation_stall_timeout": 120,
                 "allowed_origins": ["*"],
                 "kv_bits": kv_bits,
                 "kv_group_size": 64,
@@ -96,6 +111,7 @@ class DummyModelProvider:
         self.model_key = None
         self.model = None
         self.tokenizer = None
+        self.max_model_len = None
         self.draft_model = None
         self.is_batchable = False
 
@@ -149,6 +165,99 @@ class TestTextStateMachine(unittest.TestCase):
         state, rest, _ = sm.flush(state)
         full = t1 + t2 + rest
         self.assertEqual(full, "call1call2")
+
+    def test_llm_jp_harmony_dialect(self):
+        """Reasoning, final and <|end|>-separated parallel tool calls of the
+        LLM-jp Harmony dialect are split by the markers inferred for it."""
+        from types import SimpleNamespace
+
+        from mlx_lm.tokenizer_utils import _infer_structural_markers, _infer_thinking
+        from mlx_lm.tool_parsers import llm_jp_harmony as harmony
+
+        class FakeTokenizer:
+            chat_template = "{#- chat_format=llm-jp-harmony-v1 -#}"
+
+            def get_vocab(self):
+                return {"<|end|>": 11}
+
+            def encode(self, text, add_special_tokens=False):
+                return [0, 0, 0]  # token form is not used by this test
+
+        think_start, think_end, _, _ = _infer_thinking(FakeTokenizer())
+        tokenizer = SimpleNamespace(
+            has_thinking=True,
+            think_start=think_start,
+            think_end=think_end,
+            has_tool_calling=True,
+            tool_call_start=harmony.tool_call_start,
+            tool_call_end=harmony.tool_call_end,
+            structural_markers=_infer_structural_markers(FakeTokenizer()),
+        )
+        sm = make_text_state_machine(tokenizer)
+
+        def run(text):
+            # feed one character at a time and collect text per state, like the server
+            out = {"reasoning": "", "normal": "", "tool": []}
+            state = sm.make_state("normal")
+            tool_text, prev = "", "normal"
+            for ch in text:
+                state, clean, current = sm.step(state, ch)
+                if current == "reasoning":
+                    out["reasoning"] += clean
+                elif current == "tool":
+                    tool_text += clean
+                else:
+                    if prev == "tool":
+                        out["tool"].append(tool_text)
+                        tool_text = ""
+                    out["normal"] += clean
+                prev = current
+            state, rest, current = sm.flush(state)
+            if current == "tool":
+                out["tool"].append(tool_text + rest)
+            else:
+                out["normal"] += rest
+            return out
+
+        # reasoning, then two parallel calls; the last call ends with <|call|>, an
+        # end-of-sequence token that never reaches the text
+        out = run(
+            "<|channel|> analysis<|message|> I need both cities.<|end|>"
+            "<|start|> assistant to=functions.get_weather<|channel|> commentary <|constrain|>  json"
+            '<|message|> {"city": "Tokyo"}<|end|>'
+            "<|start|> assistant to=functions.get_weather<|channel|> commentary <|constrain|>  json"
+            '<|message|> {"city": "Osaka"}'
+        )
+        self.assertEqual(out["reasoning"], "I need both cities.")
+        self.assertEqual(out["normal"], "")
+        self.assertEqual(
+            [harmony.parse_tool_call(t) for t in out["tool"]],
+            [
+                {"name": "get_weather", "arguments": {"city": "Tokyo"}},
+                {"name": "get_weather", "arguments": {"city": "Osaka"}},
+            ],
+        )
+
+        # final answer: the tokenizer's one space is dropped, an intentional one survives
+        out = run(
+            "<|channel|> analysis<|message|> thinking<|end|>"
+            "<|start|> assistant<|channel|> final<|message|>  padded answer"
+        )
+        self.assertEqual(out["reasoning"], "thinking")
+        self.assertEqual(out["normal"], " padded answer")
+        self.assertEqual(out["tool"], [])
+
+        # commentary preamble is content; recipient in the channel header is a call
+        out = run(
+            "<|start|> assistant<|channel|> commentary<|message|> Let me check.<|end|>"
+            "<|start|> assistant<|channel|> commentary to=functions.get_weather"
+            ' <|constrain|>  json<|message|> {"city": "Kyoto"}'
+        )
+        self.assertEqual(out["normal"], "Let me check.")
+        self.assertEqual(
+            [harmony.parse_tool_call(t) for t in out["tool"]],
+            [{"name": "get_weather", "arguments": {"city": "Kyoto"}}],
+        )
 
     def test_partial_match_buffered_then_flushed(self):
         sm = TextStateMachine(
@@ -245,13 +354,60 @@ class TestToolCallFormatter(unittest.TestCase):
             {"items": [{"name": "noodles", "organic": True}]},
         )
 
+    def test_unparsed_tool_call_folds_into_content(self):
+        def broken_parser(tool_text, tools):
+            raise ValueError("malformed call")
+
+        formatter = ToolCallFormatter(broken_parser, tools=None)
+        raw = '<tool_call>{"name": "get_weather"</tool_call>'
+
+        self.assertEqual(formatter([raw]), [])
+        self.assertEqual(formatter.unparsed, [raw])
+
+        text, finish_reason = formatter.fold_unparsed("", "tool_calls")
+        self.assertEqual(text, raw)
+        self.assertEqual(finish_reason, "stop")
+        self.assertEqual(formatter.unparsed, [])
+
+    def test_partial_parse_keeps_valid_call_and_unparsed_text(self):
+        good = 'get_time(location="Paris")'
+
+        def selective_parser(tool_text, tools):
+            if tool_text == good:
+                return {"name": "get_time", "arguments": {"location": "Paris"}}
+            raise ValueError("malformed call")
+
+        formatter = ToolCallFormatter(selective_parser, tools=None)
+        bad = '<tool_call>{"name": '
+
+        formatted = formatter([good, bad])
+
+        self.assertEqual(formatted[0]["function"]["name"], "get_time")
+        self.assertTrue(formatter.made_valid_call)
+        self.assertEqual(formatter.unparsed, [bad])
+
+        text, finish_reason = formatter.fold_unparsed("", "tool_calls")
+        self.assertEqual(text, bad)
+        self.assertEqual(finish_reason, "tool_calls")
+
+    def test_fold_unparsed_noop_without_failures(self):
+        formatter = ToolCallFormatter(pythonic.parse_tool_call, tools=None)
+        formatter(['[get_time(location="Paris")]'])
+
+        text, finish_reason = formatter.fold_unparsed("answer", "tool_calls")
+        self.assertEqual((text, finish_reason), ("answer", "tool_calls"))
+
 
 def _complete(port, prompt, max_tokens=8):
     url = f"http://localhost:{port}/v1/completions"
-    body = {"model": "default_model", "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0}
+    body = {
+        "model": "default_model",
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+    }
     response = requests.post(url, json=body)
     return response.status_code, json.loads(response.text)
-
 
 
 class TestServer(unittest.TestCase):
@@ -354,33 +510,67 @@ class TestServer(unittest.TestCase):
         # answer goes on as a new request of the prompt, the tokens so far
         # and the close -- not a logits processor, which would turn off
         # MTP and speculative decoding.
-        sm = TextStateMachine({"normal": [("<think>", "reasoning")], "reasoning": [("</think>", "normal")]})
+        sm = TextStateMachine(
+            {
+                "normal": [("<think>", "reasoning")],
+                "reasoning": [("</think>", "normal")],
+            }
+        )
+
         def ctx(prompt):
-            return GenerationContext(has_tool_calling=False, has_thinking=True, tool_parser=None,
-                                     text_sm=sm, initial_state="reasoning", prompt=prompt,
-                                     model_key=self.response_generator.model_provider.model_key)
+            return GenerationContext(
+                has_tool_calling=False,
+                has_thinking=True,
+                tool_parser=None,
+                text_sm=sm,
+                initial_state="reasoning",
+                prompt=prompt,
+                model_key=self.response_generator.model_provider.model_key,
+            )
+
         def gen(text, token, finish=None):
-            return types.SimpleNamespace(text=text, token=token, logprob=0.0, finish_reason=finish, top_tokens=())
+            return types.SimpleNamespace(
+                text=text, token=token, logprob=0.0, finish_reason=finish, top_tokens=()
+            )
+
         thinking = [gen(" step", 10 + i) for i in range(50)]
         answer = [gen("Answer", 40), gen("", 41, "stop")]
         first = ctx([1, 2, 3])
         calls = []
+
         def fake_generate(request, args, progress_callback=None):
             calls.append((request, args))
-            return (first, iter(thinking)) if len(calls) == 1 else (ctx(request.prompt_tokens), iter(answer))
-        tokenizer = types.SimpleNamespace(has_thinking=True, think_end="</think>",
-                                          encode=lambda s, add_special_tokens=False: [7, 8])
-        with mock.patch.object(self.response_generator, "generate", side_effect=fake_generate), \
-                mock.patch.object(self.response_generator.model_provider, "tokenizer", tokenizer):
+            return (
+                (first, iter(thinking))
+                if len(calls) == 1
+                else (ctx(request.prompt_tokens), iter(answer))
+            )
+
+        tokenizer = types.SimpleNamespace(
+            has_thinking=True,
+            think_end="</think>",
+            encode=lambda s, add_special_tokens=False: [7, 8],
+        )
+        with mock.patch.object(
+            self.response_generator, "generate", side_effect=fake_generate
+        ), mock.patch.object(
+            self.response_generator.model_provider, "tokenizer", tokenizer
+        ):
             response = requests.post(
                 f"http://localhost:{self.port}/v1/chat/completions",
-                json={"model": "default_model", "messages": [{"role": "user", "content": "hi"}],
-                      "thinking_budget": 3, "max_tokens": 100},
+                json={
+                    "model": "default_model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking_budget": 3,
+                    "max_tokens": 100,
+                },
             )
         self.assertEqual(response.status_code, 200, response.text)
         message = response.json()["choices"][0]["message"]
         self.assertEqual(message["content"].strip(), "Answer")
-        self.assertEqual(message["reasoning"], " step step step\n\nI have to answer now.\n")
+        self.assertEqual(
+            message["reasoning"], " step step step\n\nI have to answer now.\n"
+        )
         self.assertEqual(len(calls), 2)
         carried, args = calls[1]
         self.assertEqual(carried.prompt_tokens, [1, 2, 3, 10, 11, 12, 7, 8])
@@ -390,27 +580,62 @@ class TestServer(unittest.TestCase):
         self.assertEqual(response.json()["usage"]["prompt_tokens"], 3)
 
     def _budget_run(self, thinking, budget, max_tokens=100, answer=None):
-        sm = TextStateMachine({"normal": [("<think>", "reasoning")], "reasoning": [("</think>", "normal")]})
+        sm = TextStateMachine(
+            {
+                "normal": [("<think>", "reasoning")],
+                "reasoning": [("</think>", "normal")],
+            }
+        )
+
         def ctx(prompt):
-            return GenerationContext(has_tool_calling=False, has_thinking=True, tool_parser=None,
-                                     text_sm=sm, initial_state="reasoning", prompt=prompt,
-                                     model_key=self.response_generator.model_provider.model_key)
+            return GenerationContext(
+                has_tool_calling=False,
+                has_thinking=True,
+                tool_parser=None,
+                text_sm=sm,
+                initial_state="reasoning",
+                prompt=prompt,
+                model_key=self.response_generator.model_provider.model_key,
+            )
+
         def gen(text, token, finish=None):
-            return types.SimpleNamespace(text=text, token=token, logprob=0.0, finish_reason=finish, top_tokens=())
-        gens = [gen(t, 10 + i) if isinstance(t, str) else gen(t[0], 10 + i, t[1]) for i, t in enumerate(thinking)]
+            return types.SimpleNamespace(
+                text=text, token=token, logprob=0.0, finish_reason=finish, top_tokens=()
+            )
+
+        gens = [
+            gen(t, 10 + i) if isinstance(t, str) else gen(t[0], 10 + i, t[1])
+            for i, t in enumerate(thinking)
+        ]
         answer = answer or [gen("Answer", 40), gen("", 41, "stop")]
         calls = []
+
         def fake_generate(request, args, progress_callback=None):
             calls.append((request, args))
-            return (ctx([1, 2, 3]), iter(gens)) if len(calls) == 1 else (ctx(request.prompt_tokens), iter(answer))
-        tokenizer = types.SimpleNamespace(has_thinking=True, think_end="</think>",
-                                          encode=lambda s, add_special_tokens=False: [7, 8])
-        with mock.patch.object(self.response_generator, "generate", side_effect=fake_generate), \
-                mock.patch.object(self.response_generator.model_provider, "tokenizer", tokenizer):
+            return (
+                (ctx([1, 2, 3]), iter(gens))
+                if len(calls) == 1
+                else (ctx(request.prompt_tokens), iter(answer))
+            )
+
+        tokenizer = types.SimpleNamespace(
+            has_thinking=True,
+            think_end="</think>",
+            encode=lambda s, add_special_tokens=False: [7, 8],
+        )
+        with mock.patch.object(
+            self.response_generator, "generate", side_effect=fake_generate
+        ), mock.patch.object(
+            self.response_generator.model_provider, "tokenizer", tokenizer
+        ):
             response = requests.post(
                 f"http://localhost:{self.port}/v1/chat/completions",
-                json={"model": "default_model", "messages": [{"role": "user", "content": "hi"}],
-                      "thinking_budget": budget, "max_tokens": max_tokens},
+                json={
+                    "model": "default_model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking_budget": budget,
+                    "max_tokens": max_tokens,
+                },
             )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json(), calls
@@ -418,7 +643,9 @@ class TestServer(unittest.TestCase):
     def test_thinking_budget_edges(self):
         # Zero: closed before any reasoning token.
         out, calls = self._budget_run([" a", " b"], 0)
-        self.assertEqual(out["choices"][0]["message"]["reasoning"], "\n\nI have to answer now.\n")
+        self.assertEqual(
+            out["choices"][0]["message"]["reasoning"], "\n\nI have to answer now.\n"
+        )
         self.assertEqual(calls[1][0].prompt_tokens, [1, 2, 3, 7, 8])
         # The close uses what max_tokens leaves: the answer ends there.
         out, calls = self._budget_run([" a", " b", " c"], 2, max_tokens=4)
@@ -443,7 +670,11 @@ class TestServer(unittest.TestCase):
         for bad in (-1, "2", 1.5, True):
             response = requests.post(
                 f"http://localhost:{self.port}/v1/chat/completions",
-                json={"model": "default_model", "messages": [{"role": "user", "content": "hi"}], "thinking_budget": bad},
+                json={
+                    "model": "default_model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking_budget": bad,
+                },
             )
             self.assertEqual(response.status_code, 400, bad)
 
@@ -451,7 +682,9 @@ class TestServer(unittest.TestCase):
         # The log says what the model wrote, not only that it failed.
         formatter = ToolCallFormatter(pythonic.parse_tool_call, None, False)
         with self.assertLogs(level="WARNING") as logs:
-            self.assertEqual(formatter(['{"name": "get_time"} and much more' + "x" * 400]), [])
+            self.assertEqual(
+                formatter(['{"name": "get_time"} and much more' + "x" * 400]), []
+            )
         line = logs.output[0]
         self.assertIn('the model wrote: "{\\"name\\": \\"get_time\\"}', line)
         self.assertIn(" … ", line, "a long one is cut in the middle")
@@ -469,14 +702,22 @@ class TestServer(unittest.TestCase):
         )
         gens = [
             types.SimpleNamespace(
-                text=t, token=i, logprob=0.0, finish_reason=None, top_tokens=(),
+                text=t,
+                token=i,
+                logprob=0.0,
+                finish_reason=None,
+                top_tokens=(),
                 from_draft=d,
             )
             for i, (t, d) in enumerate([("a", False), ("b", True), ("c", True)])
         ]
         gens.append(
             types.SimpleNamespace(
-                text="", token=99, logprob=0.0, finish_reason="stop", top_tokens=(),
+                text="",
+                token=99,
+                logprob=0.0,
+                finish_reason="stop",
+                top_tokens=(),
                 from_draft=False,
             )
         )
@@ -484,8 +725,9 @@ class TestServer(unittest.TestCase):
         clock = iter([10.0, 12.0, 13.0, 14.0, 15.5])
         with mock.patch.object(
             self.response_generator, "generate", return_value=(ctx, iter(gens))
-        ), mock.patch("mlx_lm.server._now", lambda: next(clock)), \
-                self.assertLogs(level="INFO") as logs:
+        ), mock.patch("mlx_lm.server._now", lambda: next(clock)), self.assertLogs(
+            level="INFO"
+        ) as logs:
             response = requests.post(
                 f"http://localhost:{self.port}/v1/chat/completions",
                 json={
@@ -499,30 +741,188 @@ class TestServer(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn("prompt=5 cached=2 first_token_s=2.000 tokens=4", lines[0])
         self.assertIn("decode_s=3.500 drafted=2", lines[0])
+        self.assertNotIn("client=", lines[0])
+
+    def test_request_stats_name_the_client(self):
+        ctx = GenerationContext(
+            has_tool_calling=False,
+            has_thinking=False,
+            tool_parser=None,
+            text_sm=TextStateMachine({}),
+            initial_state="normal",
+            prompt=[1],
+            prompt_cache_count=0,
+        )
+        gens = [
+            types.SimpleNamespace(
+                text="a",
+                token=1,
+                logprob=0.0,
+                finish_reason="stop",
+                top_tokens=(),
+                from_draft=False,
+                made_at=11.0,
+            )
+        ]
+        with mock.patch.object(
+            self.response_generator, "generate", return_value=(ctx, iter(gens))
+        ), self.assertLogs(level="INFO") as logs:
+            requests.post(
+                f"http://localhost:{self.port}/v1/chat/completions",
+                headers={"X-LLMTray-Client": "Claude Code; rm"},
+                json={
+                    "model": "default_model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
+            )
+        line = next(l for l in logs.output if "Request stats:" in l)
+        self.assertTrue(line.endswith(" client=Claude Code rm"), line)
+
+    def test_client_suffix_cleaning(self):
+        from mlx_lm.server import _client_suffix
+
+        self.assertEqual(_client_suffix(None), "")
+        self.assertEqual(_client_suffix(" ;=\r\n "), "")
+        self.assertEqual(_client_suffix("Codex"), " client=Codex")
+        self.assertEqual(_client_suffix("caf\u00e9\u00b2 x"), " client=caf x")
+        self.assertEqual(_client_suffix("a" * 39 + " b"), " client=" + "a" * 39)
 
     def test_request_stats_use_generation_times(self):
         # A slow client doesn't stretch the decode time: tokens carry when
         # the generation thread made them.
         ctx = GenerationContext(
-            has_tool_calling=False, has_thinking=False, tool_parser=None,
-            text_sm=TextStateMachine({}), initial_state="normal", prompt=[1, 2], prompt_cache_count=0,
+            has_tool_calling=False,
+            has_thinking=False,
+            tool_parser=None,
+            text_sm=TextStateMachine({}),
+            initial_state="normal",
+            prompt=[1, 2],
+            prompt_cache_count=0,
         )
         gens = [
-            types.SimpleNamespace(text=t, token=i, logprob=0.0, finish_reason=f, top_tokens=(),
-                                  from_draft=False, made_at=at)
-            for i, (t, f, at) in enumerate([("a", None, 11.0), ("b", None, 11.5), ("", "stop", 12.0)])
+            types.SimpleNamespace(
+                text=t,
+                token=i,
+                logprob=0.0,
+                finish_reason=f,
+                top_tokens=(),
+                from_draft=False,
+                made_at=at,
+            )
+            for i, (t, f, at) in enumerate(
+                [("a", None, 11.0), ("b", None, 11.5), ("", "stop", 12.0)]
+            )
         ]
-        clock = iter([10.0] + [99.0] * 20)   # the handler's own clock: much later
+        clock = iter([10.0] + [99.0] * 20)  # the handler's own clock: much later
         with mock.patch.object(
             self.response_generator, "generate", return_value=(ctx, iter(gens))
-        ), mock.patch("mlx_lm.server._now", lambda: next(clock)), \
-                self.assertLogs(level="INFO") as logs:
+        ), mock.patch("mlx_lm.server._now", lambda: next(clock)), self.assertLogs(
+            level="INFO"
+        ) as logs:
             requests.post(
                 f"http://localhost:{self.port}/v1/chat/completions",
-                json={"model": "default_model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                json={
+                    "model": "default_model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
             )
         line = next(l for l in logs.output if "Request stats:" in l)
         self.assertIn("first_token_s=1.000 tokens=3 decode_s=1.000", line)
+
+    def test_handle_completions_logprob_only_when_requested(self):
+        url = f"http://localhost:{self.port}/v1/completions"
+        post_data = {
+            "model": "default_model",
+            "prompt": "Once upon a time",
+            "max_tokens": 4,
+        }
+
+        # Without a seed the request is batched, with a seed it is not.
+        for extra in ({}, {"seed": 0}):
+            with mock.patch("mlx_lm.server.Response", wraps=Response) as response:
+                r = requests.post(url, json={**post_data, **extra})
+            self.assertEqual(r.status_code, 200)
+            logprobs = [c.args[2] for c in response.call_args_list]
+            self.assertTrue(logprobs)
+            self.assertTrue(all(lp is None for lp in logprobs))
+
+            with mock.patch("mlx_lm.server.Response", wraps=Response) as response:
+                r = requests.post(url, json={**post_data, **extra, "logprobs": True})
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            logprobs = [c.args[2] for c in response.call_args_list]
+            self.assertTrue(logprobs)
+            self.assertTrue(all(isinstance(lp, float) for lp in logprobs))
+            self.assertIn("logprobs", body["choices"][0])
+
+    def test_a_failing_batch_step_does_not_stop_the_server(self):
+        import sys
+
+        gen = sys.modules["mlx_lm.generate"]
+
+        real_next = gen.BatchGenerator.next
+        calls = {"n": 0}
+
+        def failing_next(self_):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return real_next(self_)
+
+        with mock.patch.object(gen.BatchGenerator, "next", failing_next):
+            status, _ = _complete(self.port, "Once upon a time")
+            self.assertNotEqual(status, 200)
+            self.assertTrue(self.response_generator.generation_available())
+            status, body = _complete(self.port, "Hello")
+            self.assertEqual(status, 200)
+            self.assertIn("choices", body)
+
+    def test_bad_bodies_answer_400(self):
+        url = f"http://localhost:{self.port}"
+        r = requests.post(url + "/v1/chat/completions", json={"model": "default_model"})
+        self.assertEqual(r.status_code, 400)
+        r = requests.post(url + "/v1/completions", json={"model": "default_model"})
+        self.assertEqual(r.status_code, 400)
+        r = requests.post(
+            url + "/v1/chat/completions",
+            json={
+                "model": "default_model",
+                "max_tokens": 4,
+                "stream": True,
+                "stream_options": {"x": 1},
+                "messages": [{"role": "user", "content": "Hi"}],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"[DONE]", r.content)
+
+    def test_max_tokens_zero_is_rejected(self):
+        url = f"http://localhost:{self.port}/v1/completions"
+        response = requests.post(url, json={"prompt": "hi", "max_tokens": 0})
+        self.assertEqual(response.status_code, 400)
+
+    def test_xtc_threshold_above_half_is_rejected(self):
+        """The server's range must match the sampler's.
+
+        `apply_xtc` rejects anything above 0.5. While the server accepted up to
+        1.0, a value in between passed validation here and raised inside the
+        sampler instead -- which is a much worse place for it to fail.
+        """
+        url = f"http://localhost:{self.port}/v1/completions"
+
+        base = {"model": "default_model", "prompt": "hi", "max_tokens": 1}
+
+        response = requests.post(url, json={**base, "xtc_threshold": 0.7})
+        self.assertEqual(response.status_code, 400)
+
+        # 0.5 is the documented maximum and must still pass validation. Assert
+        # only that it is not rejected -- the shared generation thread may have
+        # been torn down by an earlier test in this class, so a 200 here is not
+        # something this test can rely on.
+        response = requests.post(url, json={**base, "xtc_threshold": 0.5})
+        self.assertNotEqual(response.status_code, 400, response.text[:200])
 
     def test_handle_completions(self):
         url = f"http://localhost:{self.port}/v1/completions"
@@ -565,6 +965,27 @@ class TestServer(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
         usage = response.json()["usage"]
         self.assertGreater(usage["prompt_tokens_details"]["cached_tokens"], 0)
+
+    def test_handle_completions_ignore_eos(self):
+        url = f"http://localhost:{self.port}/v1/completions"
+        eos_ids = self.response_generator.model_provider.tokenizer.eos_token_ids
+        # The bias makes the model pick EOS at once.
+        post_data = {
+            "prompt": "Once upon a time",
+            "max_tokens": 8,
+            "logit_bias": {str(t): 100.0 for t in eos_ids},
+        }
+
+        body = requests.post(url, json=post_data).json()
+        self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+
+        # A seed disables batching, so this also tests the single path.
+        for extra in ({}, {"seed": 0}):
+            body = requests.post(
+                url, json={**post_data, "ignore_eos": True, **extra}
+            ).json()
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertEqual(body["usage"]["completion_tokens"], 8)
 
     def test_handle_chat_completions(self):
         url = f"http://localhost:{self.port}/v1/chat/completions"
@@ -639,6 +1060,35 @@ class TestServer(unittest.TestCase):
         self.assertIn("id", response_body)
         self.assertIn("choices", response_body)
 
+    def test_handle_chat_completions_with_dict_tool_arguments(self):
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        chat_post_data = {
+            "model": "chat_model",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "what is 2+3?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": "123",
+                            "function": {
+                                "name": "add",
+                                "arguments": {"a": 2, "b": 3},
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "content": "5", "tool_call_id": "123"},
+            ],
+        }
+        response = requests.post(url, json=chat_post_data)
+        response_body = response.text
+        self.assertIn("id", response_body)
+        self.assertIn("choices", response_body)
+
     def test_generation_thread_exit_releases_model(self):
         response_generator = ResponseGenerator(DummyModelProvider(), LRUPromptCache())
         provider = response_generator.model_provider
@@ -699,12 +1149,45 @@ class TestServer(unittest.TestCase):
 
         base = f"http://localhost:{self.port}"
         ids = [m["id"] for m in response_body["data"]]
-        self.assertEqual([m["id"] for m in requests.get(f"{base}/api/v0/models").json()["data"]], ids)
-        self.assertEqual([m["id"] for m in requests.get(f"{base}/v1/models/?x=1").json()["data"]], ids)
-        for model_id in ids:   # a local model's id is an absolute path
-            listed = requests.get(f"{base}/v1/models/{model_id.lstrip('/')}").json()["data"]
+        self.assertEqual(
+            [m["id"] for m in requests.get(f"{base}/api/v0/models").json()["data"]], ids
+        )
+        self.assertEqual(
+            [m["id"] for m in requests.get(f"{base}/v1/models/?x=1").json()["data"]],
+            ids,
+        )
+        for model_id in ids:  # a local model's id is an absolute path
+            listed = requests.get(f"{base}/v1/models/{model_id.lstrip('/')}").json()[
+                "data"
+            ]
             self.assertEqual([m["id"] for m in listed], [model_id])
         self.assertEqual(requests.get(f"{base}/v1/modelsX").status_code, 404)
+
+    def test_handle_models_without_hf_cache(self):
+        # A machine with no Hugging Face cache used to get a 200 with an empty
+        # body: the status was sent before scan_cache_dir() raised.
+        url = f"http://localhost:{self.port}/v1/models"
+        missing = CacheNotFound("no cache", cache_dir="/nonexistent/hub")
+        with mock.patch("mlx_lm.server.scan_cache_dir", side_effect=missing):
+            response = requests.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"object": "list", "data": []})
+
+    def test_handle_models_without_hf_cache_lists_local_model(self):
+        # The model given as a local path is still listed when there is no cache.
+        url = f"http://localhost:{self.port}/v1/models"
+        missing = CacheNotFound("no cache", cache_dir="/nonexistent/hub")
+        cli_args = self.response_generator.model_provider.cli_args
+        with tempfile.TemporaryDirectory() as model_dir:
+            cli_args.model = model_dir
+            try:
+                with mock.patch("mlx_lm.server.scan_cache_dir", side_effect=missing):
+                    response = requests.get(url)
+            finally:
+                cli_args.model = None
+            self.assertEqual(response.status_code, 200)
+            ids = [m["id"] for m in response.json()["data"]]
+            self.assertEqual(ids, [str(Path(model_dir).resolve())])
 
     def test_health_endpoint(self):
         url = f"http://localhost:{self.port}/health"
@@ -717,6 +1200,115 @@ class TestServer(unittest.TestCase):
         response = requests.get(url)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"status": "unavailable"})
+
+
+class TestTokenize(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.response_generator = ResponseGenerator(
+            DummyModelProvider(), LRUPromptCache()
+        )
+        cls.provider = cls.response_generator.model_provider
+        cls.tokenizer = cls.provider.tokenizer
+        cls.httpd = http.server.HTTPServer(
+            ("localhost", 0),
+            lambda *args, **kwargs: APIHandler(cls.response_generator, *args, **kwargs),
+        )
+        cls.port = cls.httpd.server_port
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join()
+        cls.response_generator.stop_and_join()
+
+    def post(self, path, body):
+        return requests.post(f"http://localhost:{self.port}{path}", json=body)
+
+    def test_tokenize_prompt(self):
+        prompt = "Once upon a time"
+
+        response = self.post("/tokenize", {"model": "default_model", "prompt": prompt})
+        self.assertEqual(response.status_code, 200)
+        expected = self.tokenizer.encode(prompt)
+        self.assertEqual(
+            response.json(),
+            {"tokens": expected, "count": len(expected), "max_model_len": 32768},
+        )
+
+        response = self.post(
+            "/tokenize", {"prompt": prompt, "add_special_tokens": False}
+        )
+        expected = self.tokenizer.encode(prompt, add_special_tokens=False)
+        self.assertEqual(response.json()["tokens"], expected)
+
+        response = self.post("/tokenize", {"prompt": prompt, "return_token_strs": True})
+        body = response.json()
+        self.assertEqual(
+            body["token_strs"], self.tokenizer.convert_ids_to_tokens(body["tokens"])
+        )
+
+    def test_tokenize_count_matches_usage(self):
+        prompt = "Once upon a time"
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": [{"type": "text", "text": "Hello!"}]},
+        ]
+        cases = [
+            ("/v1/completions", {"prompt": prompt}),
+            ("/v1/chat/completions", {"messages": messages}),
+        ]
+        for path, body in cases:
+            count = self.post("/tokenize", body).json()["count"]
+            usage = self.post(path, {**body, "max_tokens": 1}).json()["usage"]
+            self.assertEqual(count, usage["prompt_tokens"])
+
+    def test_tokenize_messages(self):
+        messages = [{"role": "user", "content": "Hello!"}]
+        response = self.post("/tokenize", {"messages": messages})
+        self.assertEqual(response.status_code, 200)
+        expected = self.tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=True
+        )
+        self.assertEqual(response.json()["tokens"], expected)
+
+    def test_tokenize_rejects_bad_requests(self):
+        messages = [{"role": "user", "content": "Hello!"}]
+        bad_bodies = [
+            {},
+            {"prompt": "a", "messages": messages},
+            {"prompt": 1},
+            {"messages": "Hello!"},
+            {"prompt": "a", "add_special_tokens": 1},
+            {"prompt": "a", "return_token_strs": "yes"},
+            {"messages": [{"role": "user", "content": [{"type": "image"}]}]},
+        ]
+        for body in bad_bodies:
+            response = self.post("/tokenize", body)
+            self.assertEqual(response.status_code, 400, body)
+            self.assertIn("error", response.json())
+
+    def test_no_model_loaded(self):
+        with mock.patch.object(self.provider, "tokenizer", None):
+            response = self.post("/tokenize", {"prompt": "a"})
+            self.assertEqual(response.status_code, 503)
+
+
+class TestMaxModelLen(unittest.TestCase):
+    def test_max_model_len(self):
+        self.assertEqual(_max_model_len({"max_position_embeddings": 4096}), 4096)
+        self.assertEqual(
+            _max_model_len({"max_position_embeddings": 4096, "seq_length": 2048}),
+            2048,
+        )
+        self.assertEqual(
+            _max_model_len({"text_config": {"max_position_embeddings": 8192}}), 8192
+        )
+        self.assertIsNone(_max_model_len({"hidden_size": 64}))
 
 
 class TestServerWithDraftModel(unittest.TestCase):
@@ -893,7 +1485,9 @@ class TestServerKVCacheQuantization(unittest.TestCase):
         # error for a valid request); with quantized KV, batched too.
         status, first = _complete(self.port, "In a small village")
         self.assertEqual(status, 200)
-        status, second = _complete(self.port, "In a small village" + first["choices"][0]["text"])
+        status, second = _complete(
+            self.port, "In a small village" + first["choices"][0]["text"]
+        )
         self.assertEqual(status, 200)
         self.assertIn("choices", second)
 
@@ -1210,22 +1804,32 @@ class TestServerSingleCheckpoints(unittest.TestCase):
                     {"role": "user", "content": "Hello!"},
                 ]
                 self._chat(url, first)
-                time.sleep(0.5)   # a warmed next turn lands meanwhile
-                before = {k: v["n_sequences"] for k, v in prompt_cache.stats_by_type().items()}
+                time.sleep(0.5)  # a warmed next turn lands meanwhile
+                before = {
+                    k: v["n_sequences"] for k, v in prompt_cache.stats_by_type().items()
+                }
                 n_bytes = prompt_cache.nbytes
                 other = [first[0], {"role": "user", "content": "Read these notes."}]
                 cached = self._chat(url, other, cache_store=False)
                 time.sleep(0.5)
-                self.assertGreater(cached, 0)   # the system checkpoint served it
-                after = {k: v["n_sequences"] for k, v in prompt_cache.stats_by_type().items()}
+                self.assertGreater(cached, 0)  # the system checkpoint served it
+                after = {
+                    k: v["n_sequences"] for k, v in prompt_cache.stats_by_type().items()
+                }
                 self.assertEqual(after, before)
                 self.assertEqual(prompt_cache.nbytes, n_bytes)
 
     def test_cache_store_must_be_a_bool(self):
         provider, prompt_cache, url = self._serve()
-        response = requests.post(f"{url}/v1/chat/completions",
-                                 json={"model": "chat_model", "max_tokens": 2,
-                                       "messages": [{"role": "user", "content": "hi"}], "cache_store": "no"})
+        response = requests.post(
+            f"{url}/v1/chat/completions",
+            json={
+                "model": "chat_model",
+                "max_tokens": 2,
+                "messages": [{"role": "user", "content": "hi"}],
+                "cache_store": "no",
+            },
+        )
         self.assertEqual(response.status_code, 400)
 
     def test_prompt_cache_bytes_batched(self):
@@ -1310,12 +1914,12 @@ class TestServerSingleCheckpoints(unittest.TestCase):
         ok = make_parser().parse_args(
             ["--memory-headroom-fraction", "1", "--prefill-memory-mb", "0"]
         )
-        self.assertEqual(
-            (ok.memory_headroom_fraction, ok.prefill_memory_mb), (1.0, 0)
-        )
+        self.assertEqual((ok.memory_headroom_fraction, ok.prefill_memory_mb), (1.0, 0))
         # Unset by default: MLX's own cache limit stays.
         self.assertIsNone(make_parser().parse_args([]).buffer_cache_mb)
-        self.assertEqual(make_parser().parse_args(["--buffer-cache-mb", "512"]).buffer_cache_mb, 512)
+        self.assertEqual(
+            make_parser().parse_args(["--buffer-cache-mb", "512"]).buffer_cache_mb, 512
+        )
 
     def test_foreign_cli_args_are_clamped(self):
         gen = self._generator(prefill_step_size=128)
@@ -1450,7 +2054,7 @@ class TestServerSingleCheckpoints(unittest.TestCase):
         provider, prompt_cache, url = self._serve()
         self._chat(url, self._messages("An unrelated system prompt. " * 12))
         n_before, bytes_before = len(prompt_cache), prompt_cache.nbytes
-        with self.assertNoLogs(level="WARNING"), self._failing_eval({1}, "boom"):
+        with self.assertLogs(level="WARNING") as logs, self._failing_eval({1}, "boom"):
             try:
                 response = requests.post(
                     f"{url}/v1/chat/completions",
@@ -1463,6 +2067,11 @@ class TestServerSingleCheckpoints(unittest.TestCase):
                 self.assertNotEqual(response.status_code, 200)
             except requests.ConnectionError:
                 pass
+        # Only the request's own failure: no retry, no skipped checkpoint.
+        self.assertTrue(
+            all("Request failed during generation" in m for m in logs.output),
+            logs.output,
+        )
         self.assertEqual(len(prompt_cache), n_before)
         self.assertEqual(prompt_cache.nbytes, bytes_before)
 
@@ -1694,7 +2303,9 @@ class TestLRUPromptCache(unittest.TestCase):
         # A system and a user checkpoint, then the answered prompt.
         cache = LRUPromptCache()
         model = "m"
-        cache.insert_cache(model, list(range(16)), self._hybrid(16), cache_type="system")
+        cache.insert_cache(
+            model, list(range(16)), self._hybrid(16), cache_type="system"
+        )
         cache.insert_cache(model, list(range(32)), self._hybrid(32), cache_type="user")
         cache.insert_cache(model, list(range(48)), self._hybrid(48))
         return cache, model
@@ -1710,7 +2321,9 @@ class TestLRUPromptCache(unittest.TestCase):
             sum(c.nbytes for c in self._hybrid(32)),
         )
         stats = cache.stats_by_type()
-        self.assertEqual(stats["system"]["n_bytes"], self._windows(16) + self._kv_bytes(16))
+        self.assertEqual(
+            stats["system"]["n_bytes"], self._windows(16) + self._kv_bytes(16)
+        )
 
         # Each one comes back whole, its own positions only.
         for n in (16, 32, 48):
@@ -1731,7 +2344,8 @@ class TestLRUPromptCache(unittest.TestCase):
         cache, model = self._chain()
         cache.insert_cache(model, list(range(32)) + [7] * 16, self._hybrid(48))
         self.assertEqual(
-            cache.nbytes, self._windows(16, 32, 48, 48) + self._kv_bytes(48) + self._kv_bytes(16)
+            cache.nbytes,
+            self._windows(16, 32, 48, 48) + self._kv_bytes(48) + self._kv_bytes(16),
         )
         c, _ = cache.fetch_nearest_cache(model, list(range(32)) + [7] * 16 + [99])
         self.assertEqual(self._positions(c[1]), list(range(48)))
@@ -1785,7 +2399,9 @@ class TestLRUPromptCache(unittest.TestCase):
         # The window as stored, and the 16 new positions, unpadded.
         self.assertEqual(add, self._windows(64) + self._kv_bytes(64) // 4)
         cache.insert_cache(model, list(range(64)), self._hybrid(64))
-        self.assertEqual(cache.nbytes, self._windows(16, 32, 48, 64) + self._kv_bytes(64))
+        self.assertEqual(
+            cache.nbytes, self._windows(16, 32, 48, 64) + self._kv_bytes(64)
+        )
 
     def test_layers_of_another_kind_are_not_shared(self):
         # A checkpoint before --quantized-kv-start and a quantized answer.
@@ -1794,13 +2410,19 @@ class TestLRUPromptCache(unittest.TestCase):
         cache.insert_cache("m", list(range(48)), self._hybrid(48, quantized=True))
         self.assertEqual(
             cache.nbytes,
-            self._windows(16, 48) + self._kv_bytes(16) + self._kv_bytes(48, quantized=True),
+            self._windows(16, 48)
+            + self._kv_bytes(16)
+            + self._kv_bytes(48, quantized=True),
         )
         # Both quantized: shared.
         cache = LRUPromptCache()
-        cache.insert_cache("m", list(range(16)), self._hybrid(16, quantized=True), cache_type="system")
+        cache.insert_cache(
+            "m", list(range(16)), self._hybrid(16, quantized=True), cache_type="system"
+        )
         cache.insert_cache("m", list(range(48)), self._hybrid(48, quantized=True))
-        self.assertEqual(cache.nbytes, self._windows(16, 48) + self._kv_bytes(48, quantized=True))
+        self.assertEqual(
+            cache.nbytes, self._windows(16, 48) + self._kv_bytes(48, quantized=True)
+        )
         for n in (16, 48):
             c, _ = cache.fetch_nearest_cache("m", list(range(n)) + [99])
             self.assertIsInstance(c[1], QuantizedKVCache)
@@ -1845,7 +2467,10 @@ class TestLRUPromptCache(unittest.TestCase):
                 self.assertTrue(mx.array_equal(a, b).item())
                 self.assertEqual((live.offset, live._idx), (stored.offset, stored._idx))
                 self.assertTrue(
-                    mx.array_equal(live.make_mask(1, window_size=8), stored.make_mask(1, window_size=8)).item()
+                    mx.array_equal(
+                        live.make_mask(1, window_size=8),
+                        stored.make_mask(1, window_size=8),
+                    ).item()
                     if live.make_mask(1, window_size=8) is not None
                     else stored.make_mask(1, window_size=8) is None
                 )
@@ -1854,7 +2479,10 @@ class TestLRUPromptCache(unittest.TestCase):
         cache = LRUPromptCache()
         cache.insert_cache("m", list(range(16)), self._hybrid(16), cache_type="system")
         cache.insert_cache("m", list(range(8)) + [99] * 24, self._hybrid(32))
-        self.assertEqual(cache.nbytes, self._windows(16, 32) + self._kv_bytes(16) + self._kv_bytes(32))
+        self.assertEqual(
+            cache.nbytes,
+            self._windows(16, 32) + self._kv_bytes(16) + self._kv_bytes(32),
+        )
 
     def test_trim_to_keeps_an_entry(self):
         cache = LRUPromptCache()
@@ -2106,6 +2734,37 @@ class TestMakeSampler(unittest.TestCase):
         self.assertEqual(token.shape, (1,))
 
 
+class TestMakeLogitsProcessors(unittest.TestCase):
+    def test_ignore_eos(self):
+        class FakeTokenizer:
+            eos_token_ids = {2, 3}
+
+        def make_args(logit_bias, ignore_eos):
+            logits = LogitsProcessorArguments(
+                logit_bias=logit_bias,
+                repetition_penalty=0.0,
+                repetition_context_size=20,
+                presence_penalty=0.0,
+                presence_context_size=20,
+                frequency_penalty=0.0,
+                frequency_context_size=20,
+                ignore_eos=ignore_eos,
+            )
+            return type("Args", (), {"logits": logits})
+
+        tokenizer = FakeTokenizer()
+        self.assertEqual(_make_logits_processors(make_args(None, False), tokenizer), [])
+
+        # EOS is blocked even when the request gives it a bias.
+        args = make_args({1: 5.0, 2: 5.0}, True)
+        (processor,) = _make_logits_processors(args, tokenizer)
+        logits = processor(mx.array([[0]]), mx.zeros((1, 5)))
+        inf = float("inf")
+        self.assertEqual(logits.tolist(), [[0.0, 5.0, -inf, -inf, 0.0]])
+        # The request bias is not changed.
+        self.assertEqual(args.logits.logit_bias, {1: 5.0, 2: 5.0})
+
+
 class TestModelSwapClearsCache(unittest.TestCase):
     @mock.patch("mlx_lm.server.mx.clear_cache")
     @mock.patch("mlx_lm.server.make_prompt_cache", return_value=[])
@@ -2162,6 +2821,169 @@ class TestGenerationThreadDeath(unittest.TestCase):
         # waiting on it must give up instead of blocking forever.
         with self.assertRaisesRegex(RuntimeError, "generation thread died"):
             rg._await_response(Queue())
+
+
+class BudgetModelProvider:
+    def __init__(self, prompt_cache_bytes):
+        self.cli_args = type(
+            "obj", (object,), {"prompt_cache_bytes": prompt_cache_bytes}
+        )
+
+    def load_default(self):
+        raise RuntimeError("no model needed")
+
+
+class IdleModelProvider:
+    def __init__(self):
+        self.cli_args = type("obj", (object,), {"generation_stall_timeout": 120})
+
+    def load_default(self):
+        pass
+
+    def reset(self):
+        pass
+
+
+class FakeBatchGenerator:
+    def __init__(self, estimated_prompt_cache_nbytes):
+        self.estimated_prompt_cache_nbytes = estimated_prompt_cache_nbytes
+
+
+class TestPromptCacheBudget(unittest.TestCase):
+    def _generator(self, budget):
+        rg = ResponseGenerator(BudgetModelProvider(budget), LRUPromptCache())
+        rg.join()
+        return rg
+
+    @staticmethod
+    def _populate(cache, n, size=100):
+        for i in range(n):
+            cache.insert_cache("model", [i], [MockCache("x" * size)])
+
+    def test_trim_accounts_for_active_cache_bytes(self):
+        rg = self._generator(500)
+        self._populate(rg.prompt_cache, 4)
+
+        # 400 cached bytes with 250 active leaves room for 250, so half the
+        # entries are evicted.
+        rg._trim_to_cap(FakeBatchGenerator(250))
+        self.assertEqual(len(rg.prompt_cache), 2)
+
+    def test_trim_skipped_without_byte_budget(self):
+        rg = self._generator(None)
+        self._populate(rg.prompt_cache, 4)
+
+        rg._trim_to_cap(FakeBatchGenerator(10**9))
+        self.assertEqual(len(rg.prompt_cache), 4)
+
+
+class TestServerResilience(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.response_generator = ResponseGenerator(
+            DummyModelProvider(), LRUPromptCache()
+        )
+        cls.server_address = ("localhost", 0)
+        cls.httpd = http.server.HTTPServer(
+            cls.server_address,
+            lambda *args, **kwargs: APIHandler(cls.response_generator, *args, **kwargs),
+        )
+        cls.port = cls.httpd.server_port
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join()
+        cls.response_generator.stop_and_join()
+
+    @staticmethod
+    def _post(connection, payload):
+        body = json.dumps(payload).encode()
+        connection.request(
+            "POST",
+            "/v1/completions",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_client_disconnect_mid_stream(self):
+        # Fixed local test server. Drop the connection before the generation
+        # finishes.
+        with self.assertLogs(level="INFO") as logs:
+            connection = http.client.HTTPConnection("localhost", self.port, timeout=10)
+            self._post(
+                connection,
+                {
+                    "model": "default_model",
+                    "prompt": "Once upon a time",
+                    "max_tokens": 512,
+                    "stream": True,
+                },
+            )
+            connection.close()
+
+            deadline = time.time() + 20
+            while not any(
+                record.getMessage() == "Client disconnected during generation."
+                for record in logs.records
+            ):
+                if time.time() > deadline:
+                    self.fail("server did not log the client disconnect")
+                time.sleep(0.05)
+
+        # The server keeps serving after the disconnect.
+        connection = http.client.HTTPConnection("localhost", self.port, timeout=10)
+        self._post(
+            connection,
+            {"model": "default_model", "prompt": "Hello", "max_tokens": 5},
+        )
+        self.assertEqual(connection.getresponse().status, 200)
+        connection.close()
+
+
+class TestGenerationStall(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rg = ResponseGenerator(IdleModelProvider(), LRUPromptCache())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.rg.stop_and_join()
+
+    def setUp(self):
+        self.rg.cli_args.generation_stall_timeout = 120
+        self.rg._busy = False
+        self.rg._touch_progress()
+
+    def test_stalled_generation_is_unhealthy(self):
+        self.assertTrue(self.rg.is_healthy)
+        self.rg._busy = True
+        self.rg._last_progress = time.monotonic() - 10_000
+        self.assertFalse(self.rg.is_healthy)
+        self.rg._touch_progress()
+        self.assertTrue(self.rg.is_healthy)
+
+    def test_idle_generation_is_healthy(self):
+        # An idle server has no recent progress but is not busy.
+        self.rg._last_progress = time.monotonic() - 10_000
+        self.assertTrue(self.rg.is_healthy)
+
+    def test_stalled_generation_fails_pending_request(self):
+        self.rg.cli_args.generation_stall_timeout = 1
+        self.rg._busy = True
+        self.rg._last_progress = time.monotonic() - 10_000
+        with self.assertRaisesRegex(RuntimeError, "generation stalled"):
+            self.rg._await_response(Queue())
+
+    def test_stall_check_disabled(self):
+        self.rg.cli_args.generation_stall_timeout = 0
+        self.rg._busy = True
+        self.rg._last_progress = time.monotonic() - 10_000
+        self.assertTrue(self.rg.is_healthy)
 
 
 if __name__ == "__main__":

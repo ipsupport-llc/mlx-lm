@@ -45,7 +45,11 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
     if "type" in param:
         param_type = str(param["type"]).strip().lower()
     else:
-        param_type = "string"
+        try:
+            value = json.loads(param_value)
+        except json.JSONDecodeError:
+            return param_value
+        return value if isinstance(value, (dict, list)) else param_value
     if param_type in _string_types:
         return param_value
     elif (
@@ -55,11 +59,14 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
         or param_type.startswith("short")
         or param_type.startswith("unsigned")
     ):
-        float_param_value = float(param_value)
-        int_param_value = int(float_param_value)
-        if float_param_value - int_param_value != 0:
-            raise ValueError(f"Invalid integer literal {param_value!r}")
-        return int_param_value
+        try:
+            return int(param_value)
+        except ValueError:
+            float_param_value = float(param_value)
+            int_param_value = int(float_param_value)
+            if float_param_value - int_param_value != 0:
+                raise ValueError(f"Invalid integer literal {param_value!r}") from None
+            return int_param_value
     elif param_type.startswith("num") or param_type.startswith("float"):
         float_param_value = float(param_value)
         int_param_value = int(float_param_value)

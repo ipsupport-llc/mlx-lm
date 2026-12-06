@@ -2,6 +2,7 @@
 
 import copy
 import importlib
+import math
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +16,7 @@ from mlx_lm.generate import maybe_quantize_kv_cache
 from mlx_lm.models import rope_utils
 from mlx_lm.models.base import create_causal_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import (
+    BatchKVCache,
     KVCache,
     QuantizedRotatingKVCache,
     RotatingKVCache,
@@ -40,6 +42,7 @@ class TestModels(unittest.TestCase):
         device = mx.default_device()
         mx.set_default_device(mx.cpu)
         self.addCleanup(mx.set_default_device, device)
+
     def test_kv_cache(self):
         cache = KVCache()
 
@@ -170,7 +173,7 @@ class TestModels(unittest.TestCase):
         self.assertEqual(cache.offset, 1)
 
         # Fill up to max_size
-        for i in range(7):
+        for _ in range(7):
             k = mx.random.normal(shape=(b, h, 1, d))
             v = mx.random.normal(shape=(b, h, 1, d))
             qk, qv = cache.update_and_fetch(k, v)
@@ -689,6 +692,47 @@ class TestModels(unittest.TestCase):
         self.assertTrue(mx.all(mx.isfinite(qout)).item())
         self.assertTrue(mx.allclose(out, qout, rtol=1e-2, atol=1e-2))
 
+    def _k2_horizon_args(self, **overrides):
+        from mlx_lm.models import k2_horizon
+
+        config = dict(
+            model_type="k2_horizon",
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=4,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=1000,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=512,
+            rope_theta=10000.0,
+            num_experts=0,
+            num_experts_per_tok=0,
+            moe_intermediate_size=0,
+            mlp_only_layers=[0, 1, 2, 3],
+            num_shared_experts=0,
+            mova_num_experts=0,
+            mova_num_experts_per_tok=0,
+            attention_bias=False,
+            query_key_norm=False,
+            layernorm_num_groups=1,
+            rope_parameters=None,
+            use_sliding_window=False,
+            tie_word_embeddings=False,
+        )
+        config.update(overrides)
+        return k2_horizon.ModelArgs(**config)
+
+    def test_k2_horizon(self):
+        from mlx_lm.models import k2_horizon
+
+        args = self._k2_horizon_args()
+        model = k2_horizon.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
     def model_test_runner(self, model, model_type, vocab_size, num_layers):
         self.assertEqual(len(model.layers), num_layers)
         self.assertEqual(model.model_type, model_type)
@@ -717,6 +761,80 @@ class TestModels(unittest.TestCase):
 
         # Make sure the model can be copied / pickled
         copy.deepcopy(model)
+
+    @unittest.skipIf(
+        not mx.metal.is_available(), "Global scale is only supported on Metal backend"
+    )
+    def test_switch_linear_global_scale(self):
+        from mlx_lm.models.switch_layers import SwitchLinear
+        from mlx_lm.utils import dequantize_model
+
+        mx.random.seed(0)
+        E, N, K = 8, 128, 256
+        layer = SwitchLinear(K, N, E, bias=False)
+        # Scale the experts apart so a mixed up scale shows in the output.
+        layer.weight = layer.weight * mx.array(
+            [[1, 2, 4, 8][e % 4] for e in range(E)], mx.float32
+        ).reshape((E, 1, 1))
+
+        ql = layer.to_quantized(group_size=16, bits=4, mode="nvfp4", global_scale=True)
+        self.assertEqual(ql.global_scale.shape, (E,))
+        self.assertEqual(ql.global_scale.dtype, mx.float32)
+
+        x = mx.random.normal((16, 1, K))
+        indices = mx.random.randint(0, E, (16,))
+        w_hat = mx.stack(
+            [
+                mx.dequantize(
+                    ql.weight[e],
+                    ql.scales[e],
+                    mode="nvfp4",
+                    global_scale=ql.global_scale[e],
+                    dtype=x.dtype,
+                )
+                for e in range(E)
+            ]
+        )
+        expected = x @ w_hat[indices].swapaxes(-1, -2)
+        self.assertTrue(mx.allclose(ql(x, indices), expected, atol=1e-4))
+
+        # dequantize_model applies each expert's scale.
+        holder = nn.Module()
+        holder.layer = ql
+        weight = dequantize_model(holder).layer.weight.astype(mx.float32)
+        self.assertTrue(mx.allclose(weight, w_hat, rtol=1e-2, atol=1e-6))
+
+        # Without it the layer keeps the plain nvfp4 parameters
+        self.assertNotIn(
+            "global_scale",
+            layer.to_quantized(group_size=16, bits=4, mode="nvfp4", global_scale=False),
+        )
+        with self.assertRaises(ValueError):
+            layer.to_quantized(group_size=32, bits=4, mode="mxfp4", global_scale=True)
+
+    def left_padding_test_runner(self, model):
+        # A prompt run on its own must produce the same logits as the same
+        # prompt run as a shorter, left-padded member of a batch, both for
+        # the prefill and for a subsequent decode step.
+        model.update(tree_map(lambda p: p.astype(mx.float32), model.parameters()))
+
+        short = [5, 6, 7]
+        long = [11, 12, 13, 14, 15, 16]
+        pad = len(long) - len(short)
+
+        cache = make_prompt_cache(model)
+        single = model(mx.array([short]), cache=cache)[0, -1]
+        next_tok = mx.argmax(single)
+        single_next = model(next_tok.reshape(1, 1), cache=cache)[0, -1]
+
+        batch_cache = [BatchKVCache(left_padding=[pad, 0]) for _ in model.layers]
+        batch = mx.array([[0] * pad + short, long])
+        batched = model(batch, cache=batch_cache)[0, -1]
+        next_toks = mx.array([[next_tok.item()], [0]])
+        batched_next = model(next_toks, cache=batch_cache)[0, -1]
+
+        self.assertTrue(mx.allclose(single, batched, rtol=1e-4, atol=1e-4))
+        self.assertTrue(mx.allclose(single_next, batched_next, rtol=1e-4, atol=1e-4))
 
     def test_bailing_moe_v3(self):
         from dataclasses import replace
@@ -786,6 +904,30 @@ class TestModels(unittest.TestCase):
         for projection in ("embed_q", "unembed_out"):
             self.assertIsInstance(getattr(mla, projection), bailing_moe_v3.MultiLinear)
 
+        base_scale = (args.qk_nope_head_dim + args.qk_rope_head_dim) ** -0.5
+        self.assertAlmostEqual(model.layers[3].attention.scale, base_scale)
+        yarn_args = replace(
+            args,
+            rope_scaling={"rope_type": "yarn", "factor": 40.0, "mscale_all_dim": 1.0},
+        )
+        s = 0.1 * math.log(40.0) + 1.0
+        self.assertAlmostEqual(
+            bailing_moe_v3.Model(yarn_args).layers[3].attention.scale,
+            base_scale * s * s,
+        )
+        # these must leave the scale alone
+        for rs in (
+            {"rope_type": "yarn", "factor": 40.0, "mscale_all_dim": 0},
+            {"rope_type": "yarn", "factor": 1.0, "mscale_all_dim": 1.0},
+            {"rope_type": "default", "factor": 40.0, "mscale_all_dim": 1.0},
+        ):
+            self.assertAlmostEqual(
+                bailing_moe_v3.Model(replace(args, rope_scaling=rs))
+                .layers[3]
+                .attention.scale,
+                base_scale,
+            )
+
     def test_gear(self):
         from mlx_lm.models import gear
 
@@ -831,6 +973,279 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_lfm3(self):
+        from mlx_lm.models import lfm3
+
+        args = lfm3.ModelArgs.from_dict(
+            {
+                "model_type": "lfm3",
+                "vocab_size": 10_000,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "norm_eps": 1e-5,
+                "conv_bias": False,
+                "conv_L_cache": 7,
+                "layer_types": ["conv", "full_attention", "conv", "sliding_attention"],
+                "sliding_window": 16,
+                "rope_parameters": {
+                    "full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5},
+                    "sliding_attention": {"rope_theta": 1e4},
+                },
+            }
+        )
+        model = lfm3.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+    def test_dory(self):
+        from mlx_lm.models import dory
+
+        args = dory.ModelArgs(
+            model_type="dory",
+            vocab_size=1000,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            sliding_window=16,
+            n_input_layers=4,
+            n_recurrent_layers=8,
+            n_output_layers=4,
+            n_recurrent_loops=2,
+        )
+        model = dory.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+    def test_dory_sliding_window_cache(self):
+        from mlx.utils import tree_map_with_path
+
+        from mlx_lm.models import dory
+        from mlx_lm.models.cache import RotatingKVCache
+
+        args = dory.ModelArgs(
+            model_type="dory",
+            vocab_size=1000,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            sliding_window=8,
+            n_input_layers=4,
+            n_recurrent_layers=8,
+            n_output_layers=4,
+        )
+        # A single sliding-window attention layer: chunked prefill followed by
+        # token-by-token decoding past the window must match one full pass.
+        # Seed before building the layer, and set the scale parameters as a
+        # checkpoint stores them (multiples of initializer_range): left at ones,
+        # attention is so sharp that float32 rounding can exceed the tolerance.
+        mx.random.seed(0)
+        attn = dory.DoryAttention(args, sliding=True)
+        attn.update(
+            tree_map_with_path(
+                lambda p, v: (
+                    mx.full(v.shape, args.initializer_range)
+                    if p.split(".")[-1] in ("sqk", "s_gate")
+                    else v
+                ),
+                attn.parameters(),
+            )
+        )
+        x = mx.random.normal((1, 40, args.hidden_size)) * 0.1
+        expected = attn(x)
+
+        cache = RotatingKVCache(max_size=args.sliding_window)
+        outs = [attn(x[:, :13], cache), attn(x[:, 13:30], cache)]
+        outs += [attn(x[:, i : i + 1], cache) for i in range(30, 40)]
+        out = mx.concatenate(outs, axis=1)
+        self.assertTrue(mx.allclose(out, expected, rtol=1e-3, atol=1e-3))
+
+    def _dory_tiny_args(self, **kw):
+        from mlx_lm.models import dory
+
+        return dory.ModelArgs(
+            model_type="dory",
+            vocab_size=1000,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            n_input_layers=4,
+            n_recurrent_layers=8,
+            n_output_layers=4,
+            **kw,
+        )
+
+    def test_dory_last_loop_cache_types(self):
+        from mlx_lm.models import dory
+        from mlx_lm.models.cache import KVCache, RotatingKVCache
+
+        args = self._dory_tiny_args(
+            sliding_window=8, n_recurrent_loops=2, recurrent_kv_cache_mode="last_loop"
+        )
+        model = dory.Model(args)
+        plan, _ = model._cache_plan()
+        cache = model.make_cache()
+        lo, hi = args.n_input_layers, args.n_input_layers + args.n_recurrent_layers
+        for (i, _), idx in plan.items():
+            sliding = args.layer_types[i] == "sliding_attention"
+            if sliding and not lo <= i < hi:
+                self.assertIsInstance(cache[idx], RotatingKVCache)
+            else:
+                self.assertIs(type(cache[idx]), KVCache)
+
+        args = self._dory_tiny_args(
+            sliding_window=8, n_recurrent_loops=2, recurrent_kv_cache_mode="per_loop"
+        )
+        model = dory.Model(args)
+        plan, _ = model._cache_plan()
+        cache = model.make_cache()
+        for (i, _), idx in plan.items():
+            if args.layer_types[i] == "sliding_attention":
+                self.assertIsInstance(cache[idx], RotatingKVCache)
+            else:
+                self.assertIs(type(cache[idx]), KVCache)
+
+    def test_dory_last_loop_past_window(self):
+        from mlx.utils import tree_map_with_path
+
+        from mlx_lm.models import dory
+        from mlx_lm.models.cache import KVCache
+
+        def run(mode, full_kv=False):
+            args = self._dory_tiny_args(
+                sliding_window=8, n_recurrent_loops=2, recurrent_kv_cache_mode=mode
+            )
+            mx.random.seed(0)
+            model = dory.Model(args)
+            # Scale parameters as stored in a checkpoint (multiples of
+            # initializer_range); all-ones would make attention extremely sharp.
+            names = {"sqk", "s_gate", "suv_gate", "suv_up", "attn_alpha"}
+            names |= {"mlp_alpha", "logit_scale"}
+            std = args.initializer_range
+            model.update(
+                tree_map_with_path(
+                    lambda p, v: (
+                        mx.full(v.shape, std) if p.split(".")[-1] in names else v
+                    ),
+                    model.parameters(),
+                )
+            )
+            inputs = mx.random.randint(0, args.vocab_size, (1, 40))
+            expected = model(inputs)
+            cache = model.make_cache()
+            if full_kv:
+                cache = [KVCache() for _ in cache]
+            # Chunked prefill, then token-by-token decoding well past the window.
+            outs = [model(inputs[:, i : i + 5], cache=cache) for i in range(0, 30, 5)]
+            outs += [model(inputs[:, i : i + 1], cache=cache) for i in range(30, 40)]
+            return mx.concatenate(outs, axis=1), expected
+
+        # per_loop: the cached run matches one full uncached pass.
+        out, expected = run("per_loop")
+        self.assertTrue(mx.allclose(out, expected, rtol=1e-3, atol=1e-3))
+
+        # last_loop keeps only the last loop's keys/values for the recurrent
+        # layers (by design), so compare its cache layout with an all-KVCache
+        # cache: rotating caches on the non-recurrent sliding layers must give
+        # the same outputs past the window (the mask enforces the window).
+        out, _ = run("last_loop")
+        ref, _ = run("last_loop", full_kv=True)
+        self.assertTrue(mx.allclose(out, ref, rtol=1e-4, atol=1e-4))
+
+    def test_dory_last_loop_batch_cache(self):
+        from mlx.utils import tree_map_with_path
+
+        from mlx_lm.models import dory
+        from mlx_lm.models.cache import BatchKVCache, KVCache
+
+        def run(use_batch_cache):
+            args = self._dory_tiny_args(
+                sliding_window=8,
+                n_recurrent_loops=2,
+                recurrent_kv_cache_mode="last_loop",
+            )
+            mx.random.seed(0)
+            model = dory.Model(args)
+            names = {"sqk", "s_gate", "suv_gate", "suv_up", "attn_alpha"}
+            names |= {"mlp_alpha", "logit_scale"}
+            std = args.initializer_range
+            model.update(
+                tree_map_with_path(
+                    lambda p, v: (
+                        mx.full(v.shape, std) if p.split(".")[-1] in names else v
+                    ),
+                    model.parameters(),
+                )
+            )
+            inputs = mx.random.randint(0, args.vocab_size, (1, 40))
+            cache = model.make_cache()
+            if use_batch_cache:
+                # As BatchGenerator substitutes for batched decoding: a
+                # single-row BatchKVCache, which tracks its write cursor in
+                # `_idx` separately from `offset`.
+                cache = [
+                    BatchKVCache(left_padding=[0]) if type(c) is KVCache else c
+                    for c in cache
+                ]
+            outs = [model(inputs[:, i : i + 5], cache=cache) for i in range(0, 30, 5)]
+            outs += [model(inputs[:, i : i + 1], cache=cache) for i in range(30, 40)]
+            return mx.concatenate(outs, axis=1)
+
+        # A single-row BatchKVCache must rewind the same way plain KVCache
+        # does between loops in last_loop mode.
+        self.assertTrue(mx.allclose(run(False), run(True), rtol=1e-4, atol=1e-4))
+
+    def test_dory_sanitize_fuses_split_checkpoint_weights(self):
+        from mlx_lm.models import dory
+
+        args = self._dory_tiny_args()
+        mx.random.seed(0)
+        model = dory.Model(args)
+        params = dict(tree_flatten(model.parameters()))
+
+        H, K, d = args.num_attention_heads, args.num_key_value_heads, args.head_dim
+        I = args.intermediate_size
+        n_qk, n_v = (H + K) * d, K * d
+
+        # The real checkpoint stores q/k/v/g and gate/up as separate
+        # tensors; sanitize() fuses them into qkvg_proj/gate_up_proj.
+        # Split a fused model's own weights back apart and feed them
+        # through sanitize() to check it reassembles them in the exact
+        # [q|k|v|g] / [gate|up] order DoryAttention/DoryMLP expect.
+        split = {}
+        for k, v in params.items():
+            if k.endswith(".mixer.qkvg_proj.weight"):
+                p = k[: -len("qkvg_proj.weight")]
+                split[p + "q_proj.weight"] = v[: H * d]
+                split[p + "k_proj.weight"] = v[H * d : n_qk]
+                split[p + "v_proj.weight"] = v[n_qk : n_qk + n_v]
+                split[p + "g_proj.weight"] = v[n_qk + n_v :]
+            elif k.endswith(".mixer.gate_up_proj.weight"):
+                p = k[: -len("gate_up_proj.weight")]
+                split[p + "gate_proj.weight"] = v[:I]
+                split[p + "up_proj.weight"] = v[I:]
+            else:
+                split[k] = v
+
+        fused = model.sanitize(split)
+        self.assertEqual(set(fused.keys()), set(params.keys()))
+        for k, v in params.items():
+            self.assertTrue(mx.array_equal(fused[k], v), k)
 
     def test_lfm2(self):
         from mlx_lm.models import lfm2
@@ -1024,6 +1439,194 @@ class TestModels(unittest.TestCase):
             args.n_layers,
         )
 
+    def test_qwen4_exp(self):
+        from mlx_lm.models import qwen4_exp
+
+        args = qwen4_exp.ModelArgs(
+            model_type="qwen4_exp",
+            text_config=dict(
+                hidden_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=32,
+                vocab_size=10_000,
+                rms_norm_eps=1e-6,
+                full_attention_interval=4,
+                num_experts=8,
+                num_experts_per_tok=2,
+                moe_intermediate_size=32,
+                shared_expert_intermediate_size=32,
+                linear_num_key_heads=2,
+                linear_num_value_heads=4,
+                linear_key_head_dim=16,
+                linear_value_head_dim=16,
+                linear_conv_kernel_dim=4,
+                hc_count=4,
+                hc_lowrank=16,
+                indexer_n_heads=2,
+                indexer_kv_heads=1,
+                indexer_head_dim=16,
+                indexer_budget=8,
+                indexer_compress_ratio=4,
+                ngram_size=3,
+                heads_per_ngram=2,
+                ngram_vocab_size_base=101,
+                ple_embed_dim=128,
+                ple_layer_ids=[2],
+                eos_token_id=1,
+                rope_parameters={
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.25,
+                },
+            ),
+        )
+        model = qwen4_exp.Model(args)
+
+        # Each checkpoint layout (split block inject, n-gram row shards, norms as `w`
+        # for HF and mlx-vlm) must sanitize to the model weights.
+        ref = copy.deepcopy(model)
+        nn.quantize(
+            ref,
+            32,
+            4,
+            class_predicate=lambda _, m: hasattr(m, "to_quantized")
+            and m.weight.shape[-1] % 32 == 0,
+        )
+        weights = dict(tree_flatten(ref.parameters()))
+        self.assertEqual(set(ref.sanitize(weights)), set(weights))
+        r = args.text.hc_lowrank
+        n = len(ref.model.layers[1].ple.ple_embedding.ngram_embedding)
+        layouts = [
+            ("model.language_model.", True, "shard_"),  # HF
+            ("language_model.model.", True, "shards."),  # mlx-vlm
+            ("language_model.model.", False, "shard_"),  # TensorFold
+            ("model.", False, "shards."),  # older mlx-lm conversions
+        ]
+        for pre, raw, shard in layouts:
+            ckpt = {}
+            for k, v in weights.items():
+                if raw and k.endswith(qwen4_exp.checkpoint._FOLD_ONE):
+                    v = v - 1
+                ckpt[k.replace("model.", pre, 1)] = v
+            for k in [k for k in ckpt if k.endswith("input_mix_weight_down.weight")]:
+                p = k[: -len("weight")]
+                inject = p.replace("input_mix_weight_down", "block_inject_weight")
+                for name in ("weight", "scales", "biases"):
+                    v = ckpt.pop(p + name)
+                    ckpt[p + name] = v[:r]
+                    ckpt[inject + name] = v[r:]
+            p = pre + "layers.1.ple.ple_embedding.ngram_embedding."
+            ckpt[p + "weight_scale"] = mx.array([2.0])
+            for name in ("weight", "scales", "biases"):
+                table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(n)])
+                if name != "weight":
+                    table = table / 2
+                rows = math.ceil(table.shape[0] / 128) * 128
+                table = mx.pad(table, [(0, rows - table.shape[0]), (0, 0)])
+                for i, part in enumerate(mx.split(table, 4)):
+                    ckpt[f"{p}{shard}{i}.{name}"] = part
+            out = ref.sanitize(ckpt)
+            self.assertEqual(set(out), set(weights))
+            for k, v in weights.items():
+                self.assertTrue(mx.array_equal(out[k], v), (pre, k))
+
+        # The checkpoint's n-gram hash constants are checked, then dropped.
+        key = "model.layers.1.ple.ple_embedding.layer_multipliers"
+        mults = model.model.layers[1].ple.ple_embedding._mults
+        self.assertEqual(model.sanitize({key: mults}), {})
+        with self.assertRaises(ValueError):
+            model.sanitize({key: mults + 2})
+
+        self.model_test_runner(
+            model, args.model_type, args.text.vocab_size, args.text.num_hidden_layers
+        )
+
+        # The runner leaves the model in float16, too coarse to compare logits.
+        model.update(tree_map(lambda p: p.astype(mx.float32), model.parameters()))
+
+        # Past the indexer budget, prefill plus decoding must match a full prefill.
+        a = mx.array([list(range(2, 24))])
+        full = model(a)
+        cache = make_prompt_cache(model)
+        steps = [model(a[:, :15], cache=cache)]
+        steps += [model(a[:, i : i + 1], cache=cache) for i in range(15, 22)]
+        self.assertTrue(mx.allclose(full, mx.concatenate(steps, axis=1), atol=1e-4))
+
+        # A batch must match each row alone: a fresh row merged next to one with
+        # state (left padding), and right-padded prompts (batch generator).
+        b = mx.array([list(range(30, 37))])
+        cache = make_prompt_cache(model)
+        model(a[:, :15], cache=cache)
+        fresh = make_prompt_cache(model)
+        merged = [cs[0].merge(list(cs)) for cs in zip(cache, fresh, strict=True)]
+        out = model(mx.concatenate([a[:, 15:], b]), cache=merged)
+        self.assertTrue(mx.allclose(out[:1], full[:, 15:], atol=1e-4))
+        self.assertTrue(mx.allclose(out[1:], model(b), atol=1e-4))
+
+        empty = zip(make_prompt_cache(model), make_prompt_cache(model), strict=True)
+        right = [cs[0].merge(list(cs)) for cs in empty]
+        for c in right:
+            c.prepare(lengths=[22, 7], right_padding=[0, 15])
+        model(mx.concatenate([a, mx.pad(b, [(0, 0), (0, 15)])]), cache=right)
+        for c in right:
+            c.finalize()
+        step = mx.array([[31], [31]])
+        out = model(step, cache=right)
+        for i, x in enumerate((a, b)):
+            alone = model(mx.concatenate([x, step[:1]], axis=1))[:, -1:]
+            self.assertTrue(mx.allclose(out[i : i + 1], alone, atol=1e-4))
+
+        # A Qwen4 MoE config as transformers saves it.
+        layer_types = ["linear_attention"] * 3 + ["indexed_attention"]
+        config = {
+            "model_type": "qwen4_moe",
+            "text_config": {**args.text_config, "layer_types": layer_types},
+        }
+        moe = qwen4_exp.ModelArgs.from_dict(config)
+        self.assertEqual(moe.text.layer_types, args.text.layer_types)
+
+        # An image prompt in chunks, then decoding, matches one full forward.
+        vision = dict(
+            depth=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=4,
+            out_hidden_size=64,
+            num_position_embeddings=16,
+        )
+        model = qwen4_exp.Model(
+            qwen4_exp.ModelArgs(
+                model_type="qwen4_exp",
+                text_config=args.text_config,
+                vision_config=vision,
+                image_token_id=99,
+            )
+        )
+        image = mx.random.uniform(-1, 1, (3, 64, 96))
+        ids = mx.array([[5, 6, 7] + [99] * 6 + list(range(10, 31))])
+        emb = model.embed_inputs(ids[0], pixel_values=[image])
+        full = model(ids, input_embeddings=emb[None])
+        cache = make_prompt_cache(model)
+        emb = model.embed_inputs(ids[0, :25], pixel_values=[image])
+        steps = [
+            model(ids[:, :5], cache=cache, input_embeddings=emb[None, :5]),
+            model(ids[:, 5:25], cache=cache, input_embeddings=emb[None, 5:]),
+        ]
+        steps += [model(ids[:, i : i + 1], cache=cache) for i in range(25, 30)]
+        steps = mx.concatenate(steps, axis=1)
+        self.assertTrue(mx.allclose(steps, full[:, :30], atol=1e-4))
+
+        tower = dict(tree_flatten(model.model.vision_tower.parameters()))
+        ckpt = {"vision_tower." + k: v for k, v in tower.items()}
+        w = tower["patch_embed.proj.weight"]
+        w = w.reshape(w.shape[0], 3, 2, 16, 16).transpose(0, 2, 3, 4, 1)
+        ckpt["vision_tower.patch_embed.proj.weight"] = w
+        out = model.sanitize(ckpt)
+        self.assertEqual(set(out), {"model.vision_tower." + k for k in tower})
+        for k, v in tower.items():
+            self.assertTrue(mx.array_equal(out["model.vision_tower." + k], v), k)
+
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
 
@@ -1051,6 +1654,148 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_qwen3_moe_rope_scaling(self):
+        # Regression test: qwen3_moe declared rope_scaling but built a plain
+        # nn.RoPE, so YaRN configs were silently ignored. Mirrors the qwen3
+        # (dense) handling, including transformers >= 5 rope_parameters nesting.
+        from mlx_lm.models import qwen3_moe, rope_utils
+
+        config = {
+            "model_type": "qwen3_moe",
+            "hidden_size": 1024,
+            "num_hidden_layers": 4,
+            "intermediate_size": 2048,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "rms_norm_eps": 1e-5,
+            "head_dim": 128,
+            "vocab_size": 10_000,
+            "decoder_sparse_step": 1,
+            "mlp_only_layers": [],
+            "num_experts_per_tok": 4,
+            "num_experts": 16,
+            "moe_intermediate_size": 1024,
+            "max_position_embeddings": 4096,
+            "tie_word_embeddings": False,
+            "norm_topk_prob": True,
+            "rope_theta": 1000.0,
+        }
+
+        # No scaling: unchanged behaviour, a plain RoPE.
+        args = qwen3_moe.ModelArgs.from_dict(config)
+        model = qwen3_moe.Model(args)
+        self.assertIsInstance(model.layers[0].self_attn.rope, nn.RoPE)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        # Flat rope_scaling (the shape Qwen documents for enabling YaRN) must
+        # reach the rope layer.
+        config["rope_scaling"] = {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 1024,
+        }
+        args = qwen3_moe.ModelArgs.from_dict(config)
+        model = qwen3_moe.Model(args)
+        self.assertIsInstance(model.layers[0].self_attn.rope, rope_utils.YarnRoPE)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        # transformers >= 5 nests rope_theta and rope_scaling under
+        # rope_parameters and drops the flat fields.
+        del config["rope_theta"], config["rope_scaling"]
+        config["rope_parameters"] = {
+            "rope_theta": 1000.0,
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 1024,
+        }
+        args = qwen3_moe.ModelArgs.from_dict(config)
+        self.assertEqual(args.rope_theta, 1000.0)
+        self.assertEqual(args.rope_scaling, config["rope_parameters"])
+        model = qwen3_moe.Model(args)
+        self.assertIsInstance(model.layers[0].self_attn.rope, rope_utils.YarnRoPE)
+
+        # Flat fields from older configs still take priority.
+        config["rope_theta"] = 2000.0
+        config["rope_scaling"] = {"rope_type": "linear", "factor": 2.0}
+        args = qwen3_moe.ModelArgs.from_dict(config)
+        self.assertEqual(args.rope_theta, 2000.0)
+        self.assertEqual(args.rope_scaling, config["rope_scaling"])
+
+        # No rope_theta anywhere is an error, not a silent default.
+        del config["rope_theta"], config["rope_scaling"]
+        del config["rope_parameters"]["rope_theta"]
+        with self.assertRaises(ValueError):
+            qwen3_moe.ModelArgs.from_dict(config)
+
+    def test_kolibri1(self):
+        from mlx_lm.models import kolibri1
+
+        args = kolibri1.ModelArgs(
+            model_type="kolibri1",
+            hidden_size=128,
+            num_hidden_layers=5,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            rms_norm_eps=1e-6,
+            vocab_size=1000,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            sliding_window=4,
+            layer_types=["sliding_attention"] * 4 + ["full_attention"],
+        )
+        model = kolibri1.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+    def test_kolibri1_sanitize_expert_names(self):
+        from mlx_lm.models import kolibri1
+
+        args = kolibri1.ModelArgs(
+            model_type="kolibri1",
+            hidden_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            rms_norm_eps=1e-6,
+            vocab_size=1000,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+        model = kolibri1.Model(args)
+        nn.quantize(model, group_size=64, bits=4)
+        weights = dict(tree_flatten(model.parameters()))
+        inputs = mx.array([[0, 1, 2]])
+        expected = model(inputs)
+
+        # Stacked experts named `experts`, and one entry per expert.
+        stacked = {k.replace("switch_mlp", "experts"): v for k, v in weights.items()}
+        per_expert = {}
+        for k, v in weights.items():
+            if "switch_mlp" in k:
+                for e in range(args.num_experts):
+                    per_expert[k.replace("switch_mlp", f"experts.{e}")] = v[e]
+            else:
+                per_expert[k] = v
+
+        for layout in [weights, stacked, per_expert]:
+            loaded = kolibri1.Model(args)
+            nn.quantize(loaded, group_size=64, bits=4)
+            loaded.load_weights(list(loaded.sanitize(dict(layout)).items()))
+            self.assertTrue(mx.array_equal(loaded(inputs), expected))
 
     def check_moe_sanitize(self, model, num_experts, moe_attr):
         """Expert stacking must not be gated on layer 0 being an MoE layer."""
@@ -1153,6 +1898,129 @@ class TestModels(unittest.TestCase):
         )
         self.check_moe_sanitize(Klear.Model(args), args.num_experts, "experts")
 
+    def ernie4_5_moe_model(self):
+        from mlx_lm.models import ernie4_5_moe
+
+        args = ernie4_5_moe.ModelArgs(
+            hidden_size=8,
+            intermediate_size=8,
+            moe_intermediate_size=8,
+            model_type="ernie4_5_moe",
+            max_position_embeddings=64,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_hidden_layers=2,
+            rms_norm_eps=1e-5,
+            vocab_size=16,
+            rope_theta=1000.0,
+            use_bias=False,
+            tie_word_embeddings=True,
+            moe_num_experts=4,
+            moe_k=2,
+            moe_layer_start_index=1,
+        )
+        return ernie4_5_moe.Model(args)
+
+    def test_ernie4_5_moe_sanitize_correction_bias(self):
+        model = self.ernie4_5_moe_model()
+        gate = "model.layers.1.mlp.gate.weight"
+        key = "model.layers.1.mlp.moe_statics.e_score_correction_bias"
+        gate_weight = mx.zeros((4, 8))
+
+        # The checkpoint stores the bias as [1, E]. The model expects [E].
+        bias = mx.arange(4, dtype=mx.float32)
+        weights = model.sanitize({gate: gate_weight, key: bias[None]})
+        self.assertEqual(weights[key].shape, (4,))
+        self.assertTrue(mx.array_equal(weights[key], bias))
+        weights = model.sanitize(weights)
+        self.assertTrue(mx.array_equal(weights[key], bias))
+
+        # A MoE layer without a bias gets zeros.
+        weights = model.sanitize({gate: gate_weight})
+        self.assertTrue(mx.array_equal(weights[key], mx.zeros((4,))))
+
+        # Pipeline loading can pass only some layers, or none.
+        self.assertEqual(model.sanitize({}), {})
+        dense = {"model.layers.0.mlp.gate_proj.weight": mx.zeros((8, 8))}
+        self.assertEqual(list(model.sanitize(dense)), list(dense))
+
+        self.assertFalse(model.cast_predicate(key))
+        self.assertTrue(model.cast_predicate(gate))
+
+    def test_ernie4_5_moe_correction_bias_routing(self):
+        model = self.ernie4_5_moe_model()
+        moe = model.layers[1].mlp
+
+        # With x = ones, the logit of expert e is the sum of its gate row.
+        logits = mx.array([2.0, 1.0, 0.99, -3.0])
+        bias = mx.array([0.0, 0.0, 0.05, 0.0])
+        weights = dict(tree_flatten(model.parameters()))
+        weights["model.layers.1.mlp.gate.weight"] = mx.broadcast_to(
+            logits[:, None] / 8, (4, 8)
+        )
+        weights["model.layers.1.mlp.moe_statics.e_score_correction_bias"] = bias[
+            None
+        ].astype(mx.bfloat16)
+        model.load_weights(list(model.sanitize(weights).items()), strict=True)
+        self.assertEqual(moe.moe_statics.e_score_correction_bias.dtype, mx.bfloat16)
+
+        probs = mx.softmax(logits)
+        unbiased = set(mx.argsort(-probs)[:2].tolist())
+        expected = set(mx.argsort(-(probs + bias))[:2].tolist())
+        # The bias must flip a near-tie, otherwise the test checks nothing.
+        self.assertNotEqual(unbiased, expected)
+
+        # Replace the experts with one-hot outputs to read the routing weights.
+        selected = {}
+
+        def switch_mlp(x, inds):
+            selected["inds"] = inds
+            one_hot = (inds[..., None] == mx.arange(4)).astype(mx.float32)
+            return mx.pad(one_hot, [(0, 0), (0, 0), (0, 0), (0, 4)])
+
+        moe.switch_mlp = switch_mlp
+        with mock.patch.object(mx, "argpartition", wraps=mx.argpartition) as argpart:
+            out = moe(mx.ones((1, 1, 8)))
+
+        # A bf16 bias must not lower the precision of the selection scores.
+        self.assertEqual(argpart.call_args.args[0].dtype, mx.float32)
+        self.assertEqual(set(selected["inds"].flatten().tolist()), expected)
+
+        expected_weights = mx.zeros(4)
+        for i in expected:
+            expected_weights[i] = probs[i] / sum(probs[j] for j in expected)
+        self.assertTrue(mx.allclose(out[0, 0, :4], expected_weights, atol=1e-5))
+
+    def test_sarvam_moe(self):
+        from mlx_lm.models import sarvam_moe
+
+        args = sarvam_moe.ModelArgs(
+            model_type="sarvam_moe",
+            hidden_size=1024,
+            num_hidden_layers=4,
+            intermediate_size=2048,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            rms_norm_eps=1e-6,
+            head_dim=256,
+            vocab_size=10_000,
+            num_experts=16,
+            num_shared_experts=1,
+            num_experts_per_tok=4,
+            moe_intermediate_size=512,
+            first_k_dense_replace=1,
+            rope_theta=10000.0,
+            max_position_embeddings=4096,
+            tie_word_embeddings=False,
+            use_qk_norm=True,
+            moe_router_enable_expert_bias=True,
+            routed_scaling_factor=2.5,
+        )
+        model = sarvam_moe.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
     def test_qwen3(self):
         from mlx_lm.models import qwen3
 
@@ -1174,6 +2042,192 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_qwen3_rope_parameters(self):
+        # Regression test: configs saved by transformers >= 5 nest rope_theta
+        # and rope_scaling under rope_parameters and drop the flat fields.
+        from mlx_lm.models import qwen3
+
+        config = {
+            "model_type": "qwen3",
+            "hidden_size": 1024,
+            "num_hidden_layers": 4,
+            "intermediate_size": 2048,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 10_000,
+            "head_dim": 128,
+            "max_position_embeddings": 4096,
+            "tie_word_embeddings": False,
+            "rope_parameters": {"rope_theta": 1000.0, "rope_type": "default"},
+        }
+        args = qwen3.ModelArgs.from_dict(config)
+        self.assertEqual(args.rope_theta, 1000.0)
+        model = qwen3.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        # Scaling parameters must reach the rope layer.
+        config["rope_parameters"] = {
+            "rope_theta": 1000.0,
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 1024,
+        }
+        args = qwen3.ModelArgs.from_dict(config)
+        self.assertEqual(args.rope_theta, 1000.0)
+        self.assertEqual(args.rope_scaling, config["rope_parameters"])
+        model = qwen3.Model(args)
+        self.assertIsInstance(model.layers[0].self_attn.rope, rope_utils.YarnRoPE)
+
+        # Flat fields from older configs still take priority.
+        config["rope_theta"] = 2000.0
+        config["rope_scaling"] = {"rope_type": "linear", "factor": 2.0}
+        args = qwen3.ModelArgs.from_dict(config)
+        self.assertEqual(args.rope_theta, 2000.0)
+        self.assertEqual(args.rope_scaling, config["rope_scaling"])
+
+        # No rope_theta anywhere is an error, not a silent default.
+        del config["rope_theta"], config["rope_scaling"]
+        del config["rope_parameters"]["rope_theta"]
+        with self.assertRaises(ValueError):
+            qwen3.ModelArgs.from_dict(config)
+
+    def test_rope_parameters_from_transformers_v5(self):
+        # transformers >= 5 saves rope_theta, rope_scaling and
+        # partial_rotary_factor under rope_parameters, nested by layer type
+        # when sliding and full attention layers use different RoPE. Both
+        # layouts of the same config must build the same model.
+        from mlx_lm.models import exaone4, gemma3_text, granite, llama, phi3
+
+        base = {
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 128,
+        }
+        granite_config = {
+            **base,
+            "model_type": "granite",
+            "num_key_value_heads": 2,
+            "logits_scaling": 1.0,
+            "attention_multiplier": 1.0,
+            "embedding_multiplier": 1.0,
+            "residual_multiplier": 1.0,
+            "max_position_embeddings": 128,
+            "attention_bias": False,
+            "mlp_bias": False,
+        }
+        exaone4_config = {
+            **base,
+            "model_type": "exaone4",
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 128,
+            "head_dim": 16,
+            "tie_word_embeddings": False,
+            "sliding_window": None,
+            "sliding_window_pattern": None,
+        }
+        gemma3_config = {
+            **base,
+            "model_type": "gemma3_text",
+            "head_dim": 16,
+            "num_key_value_heads": 1,
+            "sliding_window": 8,
+            "sliding_window_pattern": 2,
+        }
+        llama3 = {
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 32,
+        }
+        longrope = {
+            "short_factor": [1.0, 1.1, 1.2, 1.3],
+            "long_factor": [2.0, 2.5, 3.0, 4.0],
+        }
+        cases = (
+            (
+                llama,
+                {**base, "model_type": "llama"},
+                {"rope_theta": 500000.0},
+                {"rope_type": "default", "rope_theta": 500000.0},
+            ),
+            (
+                llama,
+                {**base, "model_type": "llama"},
+                {
+                    "rope_theta": 500000.0,
+                    "rope_scaling": {"rope_type": "llama3", **llama3},
+                },
+                {"rope_type": "llama3", "rope_theta": 500000.0, **llama3},
+            ),
+            (
+                granite,
+                granite_config,
+                {"rope_theta": 300000.0},
+                {"rope_type": "default", "rope_theta": 300000.0},
+            ),
+            (
+                exaone4,
+                exaone4_config,
+                {"rope_theta": 1000000.0, "rope_scaling": None},
+                {"rope_type": "default", "rope_theta": 1000000.0},
+            ),
+            (
+                phi3,
+                {**base, "model_type": "phi3"},
+                {
+                    "rope_theta": 250000.0,
+                    "partial_rotary_factor": 0.5,
+                    "original_max_position_embeddings": 32,
+                    "rope_scaling": {"type": "longrope", **longrope},
+                },
+                {
+                    "rope_type": "longrope",
+                    "rope_theta": 250000.0,
+                    "partial_rotary_factor": 0.5,
+                    "original_max_position_embeddings": 32,
+                    **longrope,
+                },
+            ),
+            (
+                gemma3_text,
+                gemma3_config,
+                {
+                    "rope_theta": 500000.0,
+                    "rope_local_base_freq": 20000.0,
+                    "rope_scaling": {"rope_type": "linear", "factor": 8.0},
+                },
+                {
+                    "full_attention": {
+                        "rope_type": "linear",
+                        "factor": 8.0,
+                        "rope_theta": 500000.0,
+                    },
+                    "sliding_attention": {
+                        "rope_type": "default",
+                        "rope_theta": 20000.0,
+                    },
+                },
+            ),
+        )
+        inputs = mx.arange(48)[None]
+        for module, config, flat, rope_parameters in cases:
+            expected = module.Model(module.ModelArgs.from_dict({**config, **flat}))
+            args = module.ModelArgs.from_dict(
+                {**config, "rope_parameters": rope_parameters}
+            )
+            self.assertEqual(args.rope_theta, flat["rope_theta"])
+            model = module.Model(args)
+            model.update(expected.parameters())
+            self.assertTrue(
+                mx.array_equal(model(inputs), expected(inputs)), config["model_type"]
+            )
 
     def test_qwen3_5_family_convert_then_load_norm_not_shift_twice(self):
         text_config = {
@@ -1360,7 +2414,10 @@ class TestModels(unittest.TestCase):
                     "mm_posemb_size": 4,
                     "output_proj_dims": 6,
                 },
-                "audio_config": {"model_type": "gemma4_unified_audio", "audio_embed_dim": 5},
+                "audio_config": {
+                    "model_type": "gemma4_unified_audio",
+                    "audio_embed_dim": 5,
+                },
             }
         )
         return gemma4.Model(args)
@@ -1422,8 +2479,12 @@ class TestModels(unittest.TestCase):
         # A conversion that dropped the media weights (an mlx-lm that loaded
         # the 12B text-only): it still loads, without vision and audio.
         model = self._gemma4_unified_model()
-        kept = model.sanitize({"language_model.model.layers.0.input_layernorm.weight": mx.ones((4,))})
-        self.assertEqual(list(kept), ["language_model.model.layers.0.input_layernorm.weight"])
+        kept = model.sanitize(
+            {"language_model.model.layers.0.input_layernorm.weight": mx.ones((4,))}
+        )
+        self.assertEqual(
+            list(kept), ["language_model.model.layers.0.input_layernorm.weight"]
+        )
         self.assertIsNone(model.vision_embedder)
         self.assertIsNone(model.embed_vision)
         self.assertIsNone(model.embed_audio)
@@ -1435,14 +2496,20 @@ class TestModels(unittest.TestCase):
         positions = mx.array([[[0, 0], [1, 0], [-1, -1]]])
         frames = mx.random.uniform(shape=(1, 3, 5))
         ids = mx.array([[1, 30, 30, 2, 31, 31, 31, 3]])
-        fused, _ = model._fuse_multimodal_inputs(ids, pixels, positions, frames, mx.ones((1, 3), dtype=mx.bool_))
+        fused, _ = model._fuse_multimodal_inputs(
+            ids, pixels, positions, frames, mx.ones((1, 3), dtype=mx.bool_)
+        )
         scale = model.language_model.model.embed_scale
         h, valid = model.vision_embedder(pixels, positions)
         self.assertEqual(valid.tolist(), [[True, True, False]])
         image = model.embed_vision(h)[0, :2] / scale
         audio = model.embed_audio(frames)[0] / scale
-        self.assertTrue(mx.allclose(fused[0, 1:3], image.astype(fused.dtype), atol=1e-5))
-        self.assertTrue(mx.allclose(fused[0, 4:7], audio.astype(fused.dtype), atol=1e-5))
+        self.assertTrue(
+            mx.allclose(fused[0, 1:3], image.astype(fused.dtype), atol=1e-5)
+        )
+        self.assertTrue(
+            mx.allclose(fused[0, 4:7], audio.astype(fused.dtype), atol=1e-5)
+        )
         text = model.language_model.model.embed_tokens(mx.array([1, 2, 3]))
         self.assertTrue(mx.allclose(fused[0, mx.array([0, 3, 7])], text))
 
@@ -1458,24 +2525,39 @@ class TestModels(unittest.TestCase):
         def hf(img, p=16, k=3):
             C, H, W = img.shape
             ph, pw = H // p, W // p
-            t = img.reshape(C, ph, p, pw, p).transpose(1, 3, 2, 4, 0).reshape(ph * pw, -1)
+            t = (
+                img.reshape(C, ph, p, pw, p)
+                .transpose(1, 3, 2, 4, 0)
+                .reshape(ph * pw, -1)
+            )
             gx, gy = np.meshgrid(np.arange(pw), np.arange(ph), indexing="xy")
             pos = np.stack([gx, gy], -1).reshape(-1, 2)
             L, max_x = len(t) // (k * k), pos[:, 0].max() + 1
             kid, win = pos // k, pos % k
-            order = win[:, 0] + win[:, 1] * k + k * k * kid[:, 0] + k * max_x * kid[:, 1]
+            order = (
+                win[:, 0] + win[:, 1] * k + k * k * kid[:, 0] + k * max_x * kid[:, 1]
+            )
             perm = np.argsort(order, kind="stable")
-            merged = t[perm].reshape(L, k, k, p, p, 3).transpose(0, 1, 3, 2, 4, 5).reshape(L, -1)
+            merged = (
+                t[perm]
+                .reshape(L, k, k, p, p, 3)
+                .transpose(0, 1, 3, 2, 4, 5)
+                .reshape(L, -1)
+            )
             return merged, (pos[perm].reshape(L, k * k, 2) // k).min(1)
 
-        proc = UnifiedImageProcessor(patch_size=16, max_soft_tokens=280, pooling_kernel_size=3)
+        proc = UnifiedImageProcessor(
+            patch_size=16, max_soft_tokens=280, pooling_kernel_size=3
+        )
         rng = np.random.default_rng(0)
         for size in ((480, 640), (1000, 300), (37, 900)):
             image = Image.fromarray(rng.integers(0, 256, (*size, 3), dtype=np.uint8))
             out = proc([image])
             n = out["num_soft_tokens_per_image"][0]
             h, w = proc.size(*size)
-            ref = np.asarray(image.resize((w, h), Image.BICUBIC), dtype=np.float32) / 255
+            ref = (
+                np.asarray(image.resize((w, h), Image.BICUBIC), dtype=np.float32) / 255
+            )
             patches, positions = hf(ref.transpose(2, 0, 1))
             np.testing.assert_allclose(out["pixel_values"][0, :n], patches, atol=1e-6)
             np.testing.assert_array_equal(out["image_position_ids"][0, :n], positions)
@@ -1796,6 +2878,219 @@ class TestModels(unittest.TestCase):
             ],
         )
 
+    def test_plamo3_yarn(self):
+        from mlx_lm.models import plamo3
+
+        args = plamo3.ModelArgs(
+            hidden_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            sliding_window_pattern=2,
+            rope_scaling_factor=256.0,
+            initial_context_length=4096,
+            max_position_embeddings=262144,
+        )
+        full = plamo3.Attention(args, layer_idx=1)
+        local = plamo3.Attention(args, layer_idx=0)
+
+        dims = args.head_dim
+        freq = args.rope_theta ** (np.arange(0, dims, 2, dtype=np.float32) / dims)
+        low = (
+            dims * math.log(4096 / (32 * 2 * math.pi)) / (2 * math.log(args.rope_theta))
+        )
+        high = dims * math.log(4096 / (2 * math.pi)) / (2 * math.log(args.rope_theta))
+        ramp = np.clip(
+            (np.arange(dims // 2, dtype=np.float32) - low) / (high - low), 0, 1
+        )
+        inv_freq = ((1 - ramp) / freq + ramp / (256 * freq)).astype(np.float32)
+        np.testing.assert_allclose(1 / np.array(full.rope._freqs), inv_freq, rtol=3e-7)
+
+        x = mx.sin(mx.arange(6 * dims, dtype=mx.float32)).reshape(1, 2, 3, dims)
+        x_np = np.array(x)
+        rotated = np.concatenate(
+            (-x_np[..., dims // 2 :], x_np[..., : dims // 2]), axis=-1
+        )
+        for offset in (0, 4096):
+            phase = np.arange(offset, offset + 3, dtype=np.float32)[:, None] * inv_freq
+            phase = np.concatenate((phase, phase), axis=-1)
+            expected = (x_np * np.cos(phase) + rotated * np.sin(phase)) * (
+                1 + 0.1 * math.log(256)
+            )
+            np.testing.assert_allclose(
+                np.array(full.rope(x, offset=offset)), expected, atol=1e-3, rtol=2e-4
+            )
+        expected_local = nn.RoPE(dims, traditional=False, base=args.rope_local_theta)
+        self.assertTrue(mx.array_equal(local.rope(x), expected_local(x)))
+
+        with self.assertRaisesRegex(ValueError, "initial_context_length"):
+            plamo3.ModelArgs(rope_scaling_factor=256)
+
+    @unittest.skipUnless(mx.metal.is_available(), "Metal is required")
+    def test_plamo3_fused_qk_norm_rope(self):
+        from mlx_lm.models import plamo3
+
+        args = plamo3.ModelArgs(
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=128,
+            sliding_window_pattern=2,
+            rope_scaling_factor=256,
+            initial_context_length=4096,
+        )
+        mx.random.seed(0)
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            for layer_idx in (0, 1):
+                attention = plamo3.Attention(args, layer_idx)
+                attention.q_norm.weight = mx.random.normal((128,)) * 0.2
+                attention.k_norm.weight = mx.random.normal((128,)) * 0.2
+                attention.set_dtype(dtype)
+                attention.eval()
+                qkv = mx.random.normal((1, 1, 6 * 128)).astype(dtype)
+                q, k, _ = mx.split(qkv, [4 * 128, 5 * 128], axis=-1)
+                q = q.reshape(1, 4, 1, 128)
+                k = k.reshape(1, 1, 1, 128)
+                for offset in (0, 9, 2048, 4096, 262143):
+                    actual = plamo3._qk_norm_rope_kernel(
+                        inputs=[
+                            qkv,
+                            attention.q_norm.scale,
+                            attention.k_norm.scale,
+                            attention._rope_freqs,
+                            mx.array(offset),
+                            attention._norm_eps,
+                            attention._rope_mscale,
+                            attention._rope_base,
+                        ],
+                        template=[("T", dtype), ("NQ", 4), ("YARN", attention._yarn)],
+                        grid=(32 * 5, 1, 1),
+                        threadgroup=(32, 1, 1),
+                        output_shapes=[q.shape, k.shape],
+                        output_dtypes=[dtype, dtype],
+                    )
+                    expected = [
+                        attention.rope(attention.q_norm(q), offset=offset),
+                        attention.rope(attention.k_norm(k), offset=offset),
+                    ]
+                    for a, b in zip(actual, expected):
+                        self.assertTrue(
+                            mx.array_equal(a, b), (dtype, layer_idx, offset)
+                        )
+
+    @unittest.skipUnless(mx.metal.is_available(), "Metal is required")
+    def test_plamo3_fused_residual_norm(self):
+        from mlx_lm.models import plamo3
+
+        mx.random.seed(0)
+        for dims in (128, 1536, 4096):
+            for dtype in (mx.float32, mx.float16, mx.bfloat16):
+                x = mx.random.normal((1, 1, dims)).astype(dtype)
+                residual = mx.random.normal(x.shape).astype(dtype)
+                post = mx.random.uniform(0.1, 0.3, (dims,)).astype(dtype)
+                pre = mx.random.uniform(0.8, 1.2, (dims,)).astype(dtype)
+                h = residual + mx.fast.rms_norm(x, post, 1e-6)
+                normalized = mx.fast.rms_norm(h, pre, 1e-6)
+                actual = plamo3._residual_norm_kernel(
+                    inputs=[x, residual, post, pre, mx.array(1e-6)],
+                    template=[("T", dtype), ("D", dims)],
+                    grid=(dims // 4, 1, 1),
+                    threadgroup=(dims // 4, 1, 1),
+                    output_shapes=[x.shape, x.shape],
+                    output_dtypes=[dtype, dtype],
+                )
+                for a, b in zip(actual, (h, normalized)):
+                    self.assertTrue(mx.array_equal(a, b), (dims, dtype))
+
+    def test_plamo3_fused_attention_fallback(self):
+        from mlx_lm.models import plamo3
+
+        args = plamo3.ModelArgs(
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=128,
+            sliding_window_pattern=2,
+            rope_scaling_factor=256,
+            initial_context_length=4096,
+        )
+        for layer_idx in (0, 1):
+            attention = plamo3.Attention(args, layer_idx)
+            attention.eval()
+            cache = KVCache()
+            mx.eval(attention(mx.random.normal((1, 7, 64)), mask="causal", cache=cache))
+            baseline_cache = copy.deepcopy(cache)
+            x = mx.random.normal((1, 1, 64))
+            actual = attention(x, cache=cache)
+            with mock.patch.object(plamo3, "_qk_norm_rope_kernel", None):
+                expected = attention(x, cache=baseline_cache)
+            self.assertTrue(mx.array_equal(actual, expected))
+            attention.train()
+            # Several rows: MLX's single-query SDPA kernels have no VJP.
+            x = mx.random.normal((1, 64, 64))
+            grad = mx.grad(lambda x: attention(x).sum())(x)
+            self.assertTrue(mx.all(mx.isfinite(grad)))
+
+    def test_plamo3_sliding_window_cache_equivalence(self):
+        from mlx_lm.models import plamo3
+
+        for factor in (None, 1.0, 256.0):
+            with self.subTest(factor=factor):
+                args = plamo3.ModelArgs(
+                    hidden_size=64,
+                    intermediate_size=128,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=1,
+                    head_dim=32,
+                    vocab_size=100,
+                    window_size=8,
+                    sliding_window_pattern=2,
+                    rope_scaling_factor=factor,
+                    initial_context_length=4096 if factor == 256 else None,
+                    tie_word_embeddings=False,
+                )
+                model = plamo3.Model(args)
+                model.eval()
+                window_size = 9 if factor is None else 8
+                self.assertEqual(model.make_cache()[0].max_size, window_size)
+                mask = model.make_cache()[0].make_mask(10, return_array=True)
+                self.assertEqual(int(mask[-1].sum()), window_size)
+                tokens = mx.random.randint(0, args.vocab_size, (1, 23))
+                expected = model(tokens)
+                for chunks in ([1] * 23, [7, 1, 6, 9], [11, 12]):
+                    cache = model.make_cache()
+                    outputs = []
+                    offset = 0
+                    for size in chunks:
+                        outputs.append(
+                            model(tokens[:, offset : offset + size], cache=cache)
+                        )
+                        offset += size
+                    actual = mx.concatenate(outputs, axis=1)
+                    self.assertTrue(mx.allclose(actual, expected, atol=2e-5, rtol=2e-5))
+
+    def test_plamo3_scaled_embeddings(self):
+        from mlx_lm.models import plamo3
+
+        args = plamo3.ModelArgs(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=100,
+            sliding_window_pattern=2,
+            scale_embedding=True,
+        )
+        model = plamo3.Model(args)
+        tokens = mx.array([[1, 2, 3]])
+        embeddings = model.model.embed_tokens(tokens) * args.hidden_size**0.5
+        self.assertTrue(
+            mx.array_equal(model(tokens), model(tokens, input_embeddings=embeddings))
+        )
+
     def test_stablelm(self):
         from mlx_lm.models import stablelm
 
@@ -1988,6 +3283,111 @@ class TestModels(unittest.TestCase):
         self.assertEqual(caches[3].size(), 6)
         self.assertEqual(caches[4].size(), args.sliding_window)
 
+    def test_step3p7(self):
+        from mlx_lm.models import step3p7
+
+        text_config = dict(
+            model_type="step3p5",
+            hidden_size=256,
+            num_hidden_layers=4,
+            vocab_size=1024,
+            num_attention_heads=4,
+            num_attention_groups=2,
+            head_dim=64,
+            intermediate_size=512,
+            rms_norm_eps=1e-5,
+            rope_theta=[10000.0, 10000.0, 10000.0, 10000.0],
+            sliding_window=64,
+            layer_types=[
+                "full_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            partial_rotary_factors=[0.5, 1.0, 1.0, 0.5],
+            attention_other_setting={
+                "num_attention_heads": 8,
+                "num_attention_groups": 2,
+            },
+            use_head_wise_attn_gate=True,
+            moe_num_experts=4,
+            moe_top_k=2,
+            moe_intermediate_size=256,
+            share_expert_dim=256,
+            moe_layers_enum="1,2,3",
+        )
+        args = step3p7.ModelArgs(model_type="step3p7", text_config=text_config)
+        model = step3p7.Model(args)
+        self.assertIsInstance(model.make_cache()[1], RotatingKVCache)
+        self.model_test_runner(
+            model,
+            args.model_type,
+            text_config["vocab_size"],
+            text_config["num_hidden_layers"],
+        )
+
+    def test_step3p7_sanitize_drops_vision_and_nests_text(self):
+        from mlx_lm.models import step3p7
+
+        text_config = dict(
+            model_type="step3p5",
+            hidden_size=256,
+            num_hidden_layers=4,
+            vocab_size=1024,
+            num_attention_heads=4,
+            num_attention_groups=2,
+            head_dim=64,
+            intermediate_size=512,
+            rms_norm_eps=1e-5,
+            rope_theta=10000.0,
+            sliding_window=64,
+            partial_rotary_factors=[1.0] * 4,
+            use_head_wise_attn_gate=True,
+            moe_num_experts=4,
+            moe_top_k=2,
+            moe_intermediate_size=256,
+            share_expert_dim=256,
+            moe_layers_enum="1,2,3",
+        )
+        args = step3p7.ModelArgs(model_type="step3p7", text_config=text_config)
+        model = step3p7.Model(args)
+
+        weights = {
+            "vision_model.conv1.weight": mx.zeros((4, 4)),
+            "vision_model.transformer.resblocks.0.ln_1.weight": mx.zeros((4,)),
+            "vit_large_projector.weight": mx.zeros((4, 4)),
+            "model.embed_tokens.weight": mx.zeros((1024, 256)),
+            "lm_head.weight": mx.zeros((1024, 256)),
+            "model.norm.weight": mx.ones((256,)),
+            "model.layers.0.self_attn.q_proj.weight": mx.zeros((256, 256)),
+            "model.layers.0.self_attn.q_norm.weight": mx.zeros((64,)),
+            "model.layers.1.moe.gate.weight": mx.zeros((4, 256)),
+            "model.layers.1.moe.router_bias": mx.zeros((4,)),
+            "model.layers.1.moe.gate_proj.weight": mx.zeros((4, 256, 256)),
+            "model.layers.4.enorm.weight": mx.zeros((256,)),
+            "model.layers.4.self_attn.q_proj.weight": mx.zeros((256, 256)),
+        }
+
+        out = model.sanitize(weights)
+
+        self.assertFalse(any(k.startswith("vision_model") for k in out))
+        self.assertFalse(any("vit_large_projector" in k for k in out))
+        self.assertFalse(any("layers.4." in k for k in out))
+
+        self.assertTrue(all(k.startswith("language_model.") for k in out))
+        self.assertIn("language_model.lm_head.weight", out)
+        self.assertIn("language_model.model.embed_tokens.weight", out)
+
+        self.assertIn(
+            "language_model.model.layers.1.mlp.switch_mlp.gate_proj.weight", out
+        )
+        self.assertIn("language_model.model.layers.1.mlp.gate.gate.weight", out)
+        self.assertIn("language_model.model.layers.1.mlp.gate.router_bias", out)
+
+        self.assertTrue(
+            mx.allclose(out["language_model.model.norm.weight"], mx.full((256,), 2.0))
+        )
+
     def test_cohere(self):
         from mlx_lm.models import cohere
 
@@ -1995,6 +3395,32 @@ class TestModels(unittest.TestCase):
             model_type="cohere",
         )
         model = cohere.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+    def test_cohere2_moe(self):
+        from mlx_lm.models import cohere2_moe
+
+        args = cohere2_moe.ModelArgs(
+            model_type="cohere2_moe",
+            hidden_size=64,
+            head_dim=16,
+            num_hidden_layers=4,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=1000,
+            sliding_window=4,
+            sliding_window_pattern=3,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_num_shared_experts=0,
+            first_k_dense_replace=1,
+            prefix_dense_intermediate_size=96,
+            rms_norm_eps=1e-5,
+        )
+        model = cohere2_moe.Model(args)
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
@@ -2034,6 +3460,55 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_minicpm3(self):
+        from mlx_lm.models import minicpm3
+
+        args = minicpm3.ModelArgs(
+            model_type="minicpm3",
+            hidden_size=64,
+            dim_model_base=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=100,
+            num_key_value_heads=4,
+            q_lora_rank=32,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=8,
+            kv_lora_rank=32,
+            scale_depth=1.0,
+            scale_emb=1.0,
+            max_position_embeddings=64,
+            rope_scaling={
+                "original_max_position_embeddings": 64,
+                "short_factor": [1.0] * 4,
+                "long_factor": [1.0] * 4,
+            },
+        )
+        model = minicpm3.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+        self.left_padding_test_runner(model)
+
+    def test_phixtral(self):
+        from mlx_lm.models import phixtral
+
+        args = phixtral.ModelArgs(
+            model_type="phixtral",
+            num_vocab=100,
+            model_dim=64,
+            num_heads=4,
+            num_layers=2,
+            rotary_dim=16,
+            num_experts_per_tok=2,
+            num_local_experts=4,
+        )
+        model = phixtral.Model(args)
+        self.model_test_runner(model, args.model_type, args.num_vocab, args.num_layers)
+        self.left_padding_test_runner(model)
 
     def test_mamba(self):
         from mlx_lm.models import mamba
@@ -2102,6 +3577,74 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_g9v3(self):
+        from mlx_lm.models import g9v3
+
+        args = g9v3.ModelArgs(
+            model_type="g9v3",
+            vocab_size=130560,
+            hidden_size=2048,
+            num_attention_heads=32,
+            head_dim=128,
+            num_key_value_heads=2,
+            use_gated_attention=False,
+            rope_theta=5000000,
+            rope_scaling=None,
+            first_k_dense_replace=1,
+            intermediate_size=8192,
+            n_routed_experts=320,
+            num_experts_per_tok=32,
+            routed_scaling_factor=3.66,
+            n_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+            moe_intermediate_size=512,
+            n_shared_experts=1,
+            rms_norm_eps=1e-06,
+            num_hidden_layers=38,
+        )
+        model = g9v3.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+    def test_falcon_h1_without_cache(self):
+        from mlx_lm.models import falcon_h1
+
+        mx.random.seed(0)
+        args = falcon_h1.ModelArgs(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=3,
+            vocab_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            mamba_d_ssm=32,
+            mamba_n_heads=2,
+            mamba_d_head=16,
+            mamba_d_state=8,
+        )
+        model = falcon_h1.Model(args)
+        inputs = mx.array([[0, 1, 2], [2, 1, 0]])
+        targets = mx.array([[1, 2, 3], [1, 0, 3]])
+
+        with self.subTest("logits"):
+            logits = model(inputs)
+            cached_logits = model(inputs, cache=model.make_cache())
+            self.assertTrue(mx.allclose(logits, cached_logits, atol=1e-5))
+
+        def loss_fn(model):
+            return nn.losses.cross_entropy(model(inputs), targets).mean()
+
+        loss, grads = nn.value_and_grad(model, loss_fn)(model)
+        self.assertTrue(mx.isfinite(loss).item())
+        for i, layer_grads in enumerate(grads["model"]["layers"]):
+            with self.subTest(layer=i):
+                grad = layer_grads["feed_forward"]["down_proj"]["weight"]
+                self.assertTrue(mx.all(mx.isfinite(grad)).item())
+                self.assertGreater(mx.max(mx.abs(grad)).item(), 0)
 
     def test_gpt2(self):
         from mlx_lm.models import gpt2
@@ -2344,6 +3887,404 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_deepseek_v41(self):
+        from mlx_lm.models import deepseek_v41
+
+        args = deepseek_v41.ModelArgs(
+            model_type="deepseek_v41",
+            vocab_size=128,
+            hidden_size=64,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            head_dim=32,
+            q_lora_rank=32,
+            qk_rope_head_dim=8,
+            o_groups=2,
+            o_lora_rank=16,
+            moe_intermediate_size=32,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            sliding_window=4,
+            compress_ratios=(0, 2, 2, 2, 1, 1),
+            kv_source_layer_ids=(1, 4),
+            index_source_layer_ids=(1, 2, 4, 5),
+            index_n_heads=4,
+            index_head_dim=32,
+            index_topk=3,
+            candidate_source_layer_id=4,
+            candidate_topk_blocks=2,
+            candidate_block_size=2,
+        )
+        model = deepseek_v41.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+    def test_mistral4(self):
+        from mlx_lm.models import mistral4
+
+        args = mistral4.ModelArgs(
+            model_type="mistral4",
+            vocab_size=1024,
+            hidden_size=128,
+            intermediate_size=256,
+            moe_intermediate_size=256,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            n_routed_experts=4,
+            n_group=2,
+            topk_group=1,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+            routed_scaling_factor=1.0,
+            kv_lora_rank=4,
+            q_lora_rank=4,
+            qk_rope_head_dim=32,
+            v_head_dim=16,
+            qk_nope_head_dim=32,
+            norm_topk_prob=True,
+            max_position_embeddings=4096,
+            rms_norm_eps=1e-6,
+            first_k_dense_replace=0,
+            rope_parameters={
+                "rope_type": "yarn",
+                "factor": 128.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "original_max_position_embeddings": 4096,
+                "rope_theta": 100000.0,
+                "llama_4_scaling_beta": 0.1,
+            },
+        )
+        model = mistral4.Model(args)
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        s = 0.1 * math.log(128.0) + 1.0
+        self.assertAlmostEqual(
+            model.layers[0].self_attn.scale,
+            (args.qk_nope_head_dim + args.qk_rope_head_dim) ** -0.5 * s * s,
+        )
+
+        # Real fp8 layout: rank-0 scales, [E, 1, 1] for expert stacks, no "weight_".
+        e, mi, h = args.n_routed_experts, args.moe_intermediate_size, args.hidden_size
+        fp8 = lambda *s: mx.full(s, 0x38, dtype=mx.uint8)  # 0x38 is 1.0 in e4m3
+        scale = lambda v, *s: mx.full(s, v, dtype=mx.bfloat16)
+        p = "model.layers.0.mlp"
+        out = model.sanitize(
+            {
+                f"{p}.shared_experts.down_proj.weight": fp8(h, mi),
+                f"{p}.shared_experts.down_proj.weight_scale_inv": scale(2.0),
+                f"{p}.shared_experts.down_proj.activation_scale": scale(1.0),
+                f"{p}.experts.down_proj": fp8(e, h, mi),
+                f"{p}.experts.down_proj_scale_inv": scale(4.0, e, 1, 1),
+                f"{p}.experts.down_proj_activation_scale": scale(1.0, e, 1, 1),
+                f"{p}.experts.gate_up_proj": fp8(e, 2 * mi, h),
+                f"{p}.experts.gate_up_proj_scale_inv": scale(8.0, e, 1, 1),
+            }
+        )
+        self.assertFalse([k for k in out if "activation_scale" in k])
+        self.assertFalse([k for k, v in out.items() if v.dtype == mx.uint8])
+        for name, shape, value in (
+            ("shared_experts.down_proj", (h, mi), 2.0),
+            ("switch_mlp.down_proj", (e, h, mi), 4.0),
+            ("switch_mlp.gate_proj", (e, mi, h), 8.0),
+            ("switch_mlp.up_proj", (e, mi, h), 8.0),
+        ):
+            w = out[f"{p}.{name}.weight"]
+            self.assertEqual(w.shape, shape)
+            self.assertEqual(w.reshape(-1)[0].item(), value)
+
+    def test_deepseek_v32_indexer_keeps_attention_sinks(self):
+        # Regression test for #1443: once a sequence exceeds `index_topk`, the
+        # Indexer's learned top-k selection must never let the first few key
+        # positions (attention sinks) drop out, or sparse decoding collapses.
+        from mlx_lm.models import deepseek_v32
+
+        mx.random.seed(0)
+
+        args = deepseek_v32.ModelArgs(
+            model_type="deepseek_v32",
+            hidden_size=32,
+            index_head_dim=8,
+            index_n_heads=2,
+            index_topk=200,
+            q_lora_rank=16,
+            qk_rope_head_dim=4,
+        )
+        indexer = deepseek_v32.Indexer(args)
+
+        b, s_total = 1, 400
+        x = mx.random.normal((b, s_total, args.hidden_size)) * 0.05
+        # A "distractor" block outside both the sink zone (0..3) and the local
+        # recency window competes for the ranking on raw score alone.
+        x = mx.concatenate([x[:, :50], x[:, 50:150] * 20.0, x[:, 150:]], axis=1)
+        qr = mx.random.normal((b, s_total, args.q_lora_rank))
+        mask = mx.tril(mx.ones((s_total, s_total), dtype=mx.bool_))
+
+        topk_indices = indexer(x, qr, mask, cache=None)
+        self.assertIsNotNone(topk_indices)
+
+        last_row = set(topk_indices[0, 0, -1].tolist())
+        self.assertEqual(last_row & set(range(4)), set(range(4)))
+
+    def test_deepseek_v32_indexer_keeps_padded_batch_sinks(self):
+        # Under BatchKVCache, offset/left_padding are per-sequence arrays, not
+        # a python scalar, and "sink" means the first real tokens of each
+        # sequence rather than buffer column 0 once left-padding shifts them.
+        from mlx_lm.models import deepseek_v32
+        from mlx_lm.models.base import create_causal_mask
+        from mlx_lm.models.cache import BatchKVCache
+
+        mx.random.seed(0)
+
+        args = deepseek_v32.ModelArgs(
+            model_type="deepseek_v32",
+            hidden_size=32,
+            index_head_dim=8,
+            index_n_heads=2,
+            index_topk=200,
+            q_lora_rank=16,
+            qk_rope_head_dim=4,
+        )
+        indexer = deepseek_v32.Indexer(args)
+
+        b, s_total = 2, 400
+        left_padding = [0, 30]
+        x = mx.random.normal((b, s_total, args.hidden_size)) * 0.05
+        x = mx.concatenate([x[:, :50], x[:, 50:150] * 20.0, x[:, 150:]], axis=1)
+        qr = mx.random.normal((b, s_total, args.q_lora_rank))
+        mask = create_causal_mask(s_total, left_padding=mx.array(left_padding))
+
+        cache = BatchKVCache(left_padding)
+        topk_indices = indexer(x, qr, mask, cache=cache)
+        self.assertEqual(topk_indices.shape[0], b)
+
+        for i, pad in enumerate(left_padding):
+            real_sinks = set(range(pad, pad + 4))
+            last_row = set(topk_indices[i, 0, -1].tolist())
+            self.assertEqual(last_row & real_sinks, real_sinks)
+
+    def test_deepseek_v4_rope_inverse(self):
+
+        from mlx_lm.models.deepseek_v4 import DeepseekV4RoPE
+
+        scaling = {
+            "type": "yarn",
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        }
+        rope = DeepseekV4RoPE(8, 160000, scaling)
+        x = mx.random.uniform(shape=(1, 2, 4, 8))
+        y = rope(x, offset=3)
+        z = rope(y, offset=3, inverse=True)
+        self.assertTrue(mx.allclose(x, z, rtol=1e-5, atol=1e-5))
+
+    def test_deepseek_v4_sinkhorn(self):
+        from mlx_lm.models.deepseek_v4 import hc_split_sinkhorn
+
+        hc = 4
+        n = 16
+        mix_hc = (2 + hc) * hc
+        mixes = mx.random.normal(shape=(n, mix_hc))
+        hc_scale = mx.ones((3,)) * 0.1
+        hc_base = mx.zeros((mix_hc,))
+        _pre, _post, comb = hc_split_sinkhorn(mixes, hc_scale, hc_base, hc, 20, 1e-6)
+        row_sums = comb.sum(axis=-1)
+        col_sums = comb.sum(axis=-2)
+        self.assertTrue(mx.all(mx.abs(row_sums - 1.0) < 1e-3))
+        self.assertTrue(mx.all(mx.abs(col_sums - 1.0) < 1e-3))
+
+    def test_deepseek_v4(self):
+        from mlx_lm.models import deepseek_v4
+        from mlx_lm.models.cache import RotatingKVCache
+
+        args = deepseek_v4.ModelArgs(
+            model_type="deepseek_v4",
+            vocab_size=64,
+            hidden_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            q_lora_rank=32,
+            o_lora_rank=32,
+            o_groups=2,
+            head_dim=32,
+            qk_rope_head_dim=8,
+            sliding_window=8,
+            compress_ratios=[0, 0, 4, 0],
+            index_n_heads=4,
+            index_head_dim=32,
+            index_topk=4,
+            moe_intermediate_size=64,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            num_hash_layers=1,
+            hc_mult=2,
+            hc_sinkhorn_iters=4,
+            max_position_embeddings=256,
+            rope_scaling={
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "factor": 2,
+                "original_max_position_embeddings": 128,
+                "type": "yarn",
+            },
+        )
+        model = deepseek_v4.Model(args)
+        self.assertEqual(len(model.layers), args.num_hidden_layers)
+        self.assertEqual(model.model_type, args.model_type)
+
+        caches = model.make_cache()
+        from mlx_lm.models.cache import ArraysCache, CacheList
+
+        self.assertIsInstance(caches[0], RotatingKVCache)
+        self.assertIsInstance(caches[1], RotatingKVCache)
+        self.assertIsInstance(caches[2], CacheList)
+        self.assertIsInstance(caches[2].caches[0], RotatingKVCache)
+        self.assertIsInstance(caches[2].caches[1], ArraysCache)
+        self.assertIsInstance(caches[3], RotatingKVCache)
+
+        # Prefill-only path (no cache)
+        # Prefill length deliberately exceeds ``sliding_window=8`` so the
+        # RotatingKVCache's post-wrap / ring-buffer path, the compressed-KV
+        # buffer growth, and the stored-window-len > config-window case are
+        # all covered. Previous test used 7 tokens (< window) and missed an
+        # entire class of mask-size bugs.
+        inputs = mx.array(
+            [[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]], dtype=mx.int32
+        )
+        out = model(inputs)
+        self.assertEqual(out.shape, (1, inputs.shape[1], args.vocab_size))
+
+        # Stepped-decode with cache matches one-shot prefill on the last token.
+        caches = model.make_cache()
+        last = None
+        for i in range(inputs.shape[1]):
+            last = model(inputs[:, i : i + 1], cache=caches)
+        diff = mx.max(mx.abs(out[0, -1] - last[0, -1])).item()
+        self.assertLess(diff, 1e-3)
+
+    def test_deepseek_v4_hash_gate(self):
+        from mlx_lm.models import deepseek_v4
+
+        args = deepseek_v4.ModelArgs(
+            model_type="deepseek_v4",
+            vocab_size=8,
+            hidden_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            q_lora_rank=32,
+            o_lora_rank=32,
+            o_groups=1,
+            head_dim=32,
+            qk_rope_head_dim=8,
+            sliding_window=4,
+            compress_ratios=[0],
+            index_n_heads=2,
+            index_head_dim=32,
+            index_topk=2,
+            moe_intermediate_size=32,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            num_hash_layers=1,
+            hc_mult=2,
+            hc_sinkhorn_iters=2,
+            max_position_embeddings=16,
+            rope_scaling=None,
+        )
+        gate = deepseek_v4.MoEGate(args, layer_id=0)
+        # Force a known tid2eid table
+        table = mx.array(
+            [
+                [0, 1],
+                [1, 2],
+                [2, 3],
+                [3, 0],
+                [0, 2],
+                [1, 3],
+                [2, 0],
+                [3, 1],
+            ],
+            dtype=mx.int32,
+        )
+        gate.tid2eid = table
+        x = mx.random.normal(shape=(1, 4, args.hidden_size))
+        input_ids = mx.array([[0, 3, 5, 7]], dtype=mx.int32)
+        inds, _ = gate(x, input_ids)
+        inds = inds.reshape(-1, args.num_experts_per_tok)
+        expected = mx.stack([table[0], table[3], table[5], table[7]])
+        self.assertTrue(mx.all(inds == expected))
+
+    def test_glm_moe_dsa(self):
+        from mlx_lm.models import glm_moe_dsa
+
+        args = glm_moe_dsa.ModelArgs(
+            model_type="glm_moe_dsa",
+            vocab_size=1024,
+            hidden_size=128,
+            index_head_dim=16,
+            index_n_heads=4,
+            index_topk=4,
+            intermediate_size=256,
+            moe_intermediate_size=256,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            n_shared_experts=1,
+            n_routed_experts=4,
+            routed_scaling_factor=2.5,
+            kv_lora_rank=16,
+            q_lora_rank=24,
+            qk_rope_head_dim=16,
+            v_head_dim=32,
+            qk_nope_head_dim=16,
+            topk_method="noaux_tc",
+            scoring_func="sigmoid",
+            norm_topk_prob=True,
+            n_group=2,
+            topk_group=1,
+            num_experts_per_tok=2,
+            moe_layer_freq=1,
+            first_k_dense_replace=1,
+            max_position_embeddings=1024,
+            rms_norm_eps=1e-5,
+            rope_parameters={"rope_theta": 10000.0},
+            attention_bias=False,
+            index_topk_pattern="FSFSFS",
+        )
+        self.assertEqual(
+            args.indexer_types,
+            ["full", "shared", "full", "shared", "full", "shared"],
+        )
+        model = glm_moe_dsa.Model(args)
+
+        has_indexer = [l.self_attn.indexer is not None for l in model.model.layers]
+        self.assertEqual(has_indexer, [True, False, True, False, True, False])
+
+        self.model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        prompt = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+        cache = make_prompt_cache(model)
+        logits = model(prompt, cache=cache)
+        self.assertEqual(logits.shape, (1, 8, args.vocab_size))
+        nxt = mx.argmax(logits[0, -1:, :], keepdims=True)
+        logits = model(nxt, cache=cache)
+        self.assertEqual(logits.shape, (1, 1, args.vocab_size))
+        self.assertTrue(mx.all(mx.isfinite(logits)).item())
+        mx.eval([c.state for c in cache])
+
     def test_gemma2(self):
         from mlx_lm.models import gemma2
 
@@ -2362,6 +4303,50 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_gemma2_grouped_query_batched_mask(self):
+        # Under GQA, gemma2 makes 5-D scores but the mask stays 4-D.
+        # test_gemma2 has repeats == 1, so it does not use this path.
+        from mlx_lm.models import gemma2
+
+        args = gemma2.ModelArgs(
+            model_type="gemma2",
+            hidden_size=128,
+            num_hidden_layers=2,
+            intermediate_size=256,
+            num_attention_heads=8,
+            head_dim=16,
+            rms_norm_eps=1e-4,
+            vocab_size=128,
+            num_key_value_heads=4,  # repeats == 2
+        )
+        model = gemma2.Model(args)
+        mx.eval(model.parameters())
+
+        # A batch of n_kv_heads broadcasts without an error, but masks the
+        # wrong axis. Other batch sizes raise.
+        left_padding = [3, 1, 2, 0]
+        B, L = len(left_padding), 6
+        tokens = mx.broadcast_to(mx.arange(1, L + 1, dtype=mx.int32), (B, L))
+
+        batched = model(
+            tokens,
+            cache=[BatchKVCache(left_padding) for _ in range(args.num_hidden_layers)],
+        )
+        mx.eval(batched)
+        self.assertEqual(batched.shape, (B, L, args.vocab_size))
+
+        # Each row on its own, with its padding dropped, is the reference.
+        for i, pad in enumerate(left_padding):
+            ref = model(
+                tokens[i : i + 1, pad:],
+                cache=[KVCache() for _ in range(args.num_hidden_layers)],
+            )
+            mx.eval(ref)
+            self.assertTrue(
+                mx.allclose(batched[i, pad:], ref[0], atol=1e-4),
+                f"row {i} (left_padding={pad}) differs from the unbatched result",
+            )
 
     def test_gemma3_text(self):
         from mlx_lm.models import gemma3_text
@@ -2382,6 +4367,58 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_gemma3n_kv_shared_layers_ignore_chunking(self):
+        # KV-shared layers reuse an earlier layer's cache, which that layer has
+        # already advanced by L, so they must not read its offset for RoPE.
+        from mlx_lm.models import gemma3n
+
+        args = gemma3n.ModelArgs(
+            model_type="gemma3n",
+            text_config={
+                "model_type": "gemma3n",
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 64,
+                "num_attention_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": 64,
+                "num_key_value_heads": 1,
+                "num_kv_shared_layers": 2,
+                "vocab_size_per_layer_input": 64,
+                "sliding_window": 8,
+                "max_position_embeddings": 128,
+                "rope_local_base_freq": 1.0,
+                "rope_theta": 1000.0,
+                "final_logit_softcapping": 1.0,
+                "layer_types": [
+                    "sliding_attention",
+                    "full_attention",
+                    "sliding_attention",
+                    "full_attention",
+                ],
+                "activation_sparsity_pattern": [0.0, 0.0, 0.0, 0.0],
+                "hidden_size_per_layer_input": 8,
+                "altup_num_inputs": 1,
+                "altup_coef_clip": 1.0,
+                "altup_correct_scale": True,
+                "altup_active_idx": 0,
+                "laurel_rank": 4,
+            },
+        )
+        model = gemma3n.Model(args)
+        mx.eval(model.parameters())
+
+        def last_logits(chunks):
+            cache = model.model.language_model.make_cache()
+            for chunk in chunks:
+                out = model(mx.array([chunk]), cache=cache)
+            return out[:, -1]
+
+        whole = last_logits([[1, 2, 3, 4]])
+        chunked = last_logits([[1, 2], [3, 4]])
+        self.assertTrue(mx.allclose(whole, chunked).item())
 
     def test_gemma4_text(self):
         from mlx_lm.models import gemma4_text
@@ -2429,6 +4466,40 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+    def test_gemma4_per_layer_config(self):
+        from mlx_lm.models import gemma4
+
+        config = {
+            "vocab_size": 32,
+            "text_config": {
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 8,
+                "num_global_key_value_heads": 2,
+                "head_dim": 16,
+                "global_head_dim": 32,
+                "attention_k_eq_v": True,
+                "num_kv_shared_layers": 0,
+                "hidden_size_per_layer_input": 0,
+                "layer_types": ["sliding_attention", "full_attention"] * 2,
+            },
+        }
+        legacy = gemma4.Model(gemma4.ModelArgs.from_dict(copy.deepcopy(config)))
+        text_config = config["text_config"]
+        head_dim = text_config.pop("global_head_dim")
+        kv_heads = text_config.pop("num_global_key_value_heads")
+        text_config["per_layer_config"] = {
+            "01": {"head_dim": head_dim, "num_key_value_heads": kv_heads},
+            "03": {"head_dim": head_dim, "num_key_value_heads": kv_heads},
+        }
+        model = gemma4.Model(gemma4.ModelArgs.from_dict(config))
+        model.load_weights(tree_flatten(legacy.parameters()))
+
+        tokens = mx.array([[1, 2, 3]])
+        self.assertTrue(mx.array_equal(model(tokens), legacy(tokens)))
 
     def test_gemma4_quantized_embedding_preserves_lookup_scale(self):
         from mlx_lm.models import gemma4_text
@@ -2618,6 +4689,54 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_nemotron_h_layer_count_from_block_types(self):
+        from mlx_lm.models import nemotron_h
+
+        # transformers derives the layer count from layers_block_type and omits
+        # num_hidden_layers, so recent checkpoints do not carry the key.
+        config = {
+            "model_type": "nemotron_h",
+            "vocab_size": 1000,
+            "hidden_size": 128,
+            "intermediate_size": 128,
+            "max_position_embeddings": 1000,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "attention_bias": False,
+            "mamba_num_heads": 8,
+            "mamba_head_dim": 64,
+            "mamba_proj_bias": False,
+            "ssm_state_size": 128,
+            "conv_kernel": 3,
+            "n_groups": 4,
+            "mlp_bias": False,
+            "layer_norm_epsilon": 1e-4,
+            "use_bias": True,
+            "use_conv_bias": True,
+            "layers_block_type": ["full_attention", "linear_attention", "mlp", "moe"],
+        }
+        expected = ["*", "M", "-", "E"]
+
+        args = nemotron_h.ModelArgs.from_dict(config)
+        self.assertEqual(args.num_hidden_layers, 4)
+        self.assertEqual(args.hybrid_override_pattern, expected)
+
+        # The legacy spellings describe the same stack.
+        legacy = dict(config, layers_block_type=["attention", "conv", "mlp", "moe"])
+        self.assertEqual(
+            nemotron_h.ModelArgs.from_dict(legacy).hybrid_override_pattern, expected
+        )
+        legacy["layers_block_type"] = ["attention", "mamba", "mlp", "moe"]
+        self.assertEqual(
+            nemotron_h.ModelArgs.from_dict(legacy).hybrid_override_pattern, expected
+        )
+
+        # An unmappable block type is reported instead of raising a KeyError.
+        unknown = dict(config, layers_block_type=["sliding_attention"] * 4)
+        with self.assertRaises(ValueError) as raised:
+            nemotron_h.ModelArgs.from_dict(unknown)
+        self.assertIn("sliding_attention", str(raised.exception))
+
     def test_phi3small(self):
         from mlx_lm.models import phi3small
 
@@ -2631,15 +4750,28 @@ class TestModels(unittest.TestCase):
             num_attention_heads=4,
             num_key_value_heads=2,
             layer_norm_epsilon=1e-4,
-            vocab_size=1000,
+            vocab_size=100352,
         )
         model = phi3small.Model(args)
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+        # The dummy tokens are masked in the vocab axis
+        out = model(mx.array([[1, 2, 3]]))
+        dummy = out[..., model._dummy_tokenizer_ids]
+        self.assertTrue(mx.all(dummy == -float("inf")).item())
+
     def test_phimoe(self):
         from mlx_lm.models import phimoe
+
+        # Near ties share the weight, other picks get 1.
+        gates = mx.array([[3.0, 1.0, 0.0, -1.0], [3.0, 2.99, 0.0, -1.0]])
+        inds, scores = phimoe.sparsemixer(gates, top_k=2, jitter_eps=0.01)
+        self.assertEqual(inds.tolist(), [[0, 1], [0, 1]])
+        self.assertTrue(mx.allclose(scores, mx.array([[1.0, 1.0], [0.5025, 1.0]])))
+        loss = lambda g: phimoe.sparsemixer(g, top_k=2, jitter_eps=0.01)[1].sum()
+        mx.eval(mx.grad(loss)(gates))
 
         args = phimoe.ModelArgs(
             model_type="phimoe",
@@ -2662,6 +4794,10 @@ class TestModels(unittest.TestCase):
         self.model_test_runner(
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
+
+        args.rope_scaling = None
+        model = phimoe.Model(args)
+        self.assertIsInstance(model.layers[0].self_attn.rope, nn.RoPE)
 
     def test_recurrent_gemma(self):
         from mlx_lm.models import recurrent_gemma
@@ -2992,6 +5128,57 @@ class TestModels(unittest.TestCase):
         sanitized = model.sanitize(weights)
         self.assertNotIn("lm_head.weight", sanitized)
 
+    def test_granitemoehybrid_padded_batch(self):
+        from mlx_lm.generate import BatchGenerator, generate_step
+        from mlx_lm.models import granitemoehybrid
+
+        # Regression for #1908: the SSM update must use cache.lengths.
+        mx.random.seed(0)
+        args = granitemoehybrid.ModelArgs(
+            model_type="granitemoehybrid",
+            vocab_size=100,
+            hidden_size=64,
+            intermediate_size=128,
+            shared_intermediate_size=128,
+            num_hidden_layers=2,
+            layer_types=["mamba", "attention"],
+            max_position_embeddings=512,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            attention_bias=False,
+            embedding_multiplier=1.0,
+            attention_multiplier=0.25,
+            logits_scaling=1.0,
+            residual_multiplier=1.0,
+            rms_norm_eps=1e-5,
+            position_embedding_type="nope",
+            mamba_n_heads=4,
+            mamba_d_head=32,
+            mamba_d_state=32,
+            mamba_d_conv=4,
+            mamba_n_groups=1,
+            mamba_proj_bias=False,
+            mamba_conv_bias=True,
+        )
+        model = granitemoehybrid.Model(args)
+        # Random init hides the SSM path; strengthen it so the bug shows.
+        mamba = model.layers[0].mamba
+        mamba.A_log = mx.full(mamba.A_log.shape, -4.0)
+        mamba.conv1d.weight = mamba.conv1d.weight * 30
+
+        _, alone = next(generate_step(mx.array([7, 8, 9]), model, max_tokens=1))
+
+        gen = BatchGenerator(model, max_tokens=1)
+        uids = gen.insert([list(range(1, 13)), [7, 8, 9]])
+        got = {}
+        while len(got) < 2:
+            for r in gen.next_generated():
+                got[r.uid] = r.logprobs
+        gen.close()
+
+        err = mx.abs(got[uids[1]] - alone).max().item()
+        self.assertLess(err, 1e-5)
+
     def test_laguna_sanitize(self):
         from mlx_lm.models import laguna
 
@@ -3046,8 +5233,165 @@ class TestModels(unittest.TestCase):
                 original[k] = v
         check(original)
 
+    def test_mimo_v2_flash_attention_value_scale(self):
+        from mlx_lm.models import mimo_v2_flash
+
+        config = {
+            "model_type": "mimo_v2_flash",
+            "num_experts_per_tok": 2,
+            "hybrid_layer_pattern": [0, 1],
+            "moe_layer_freq": [0, 0],
+            "add_swa_attention_sink_bias": True,
+            "add_full_attention_sink_bias": False,
+            "sliding_window_size": 4,
+            "vocab_size": 32,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "moe_intermediate_size": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "n_shared_experts": None,
+            "n_routed_experts": 4,
+            "routed_scaling_factor": None,
+            "topk_method": "noaux_tc",
+            "scoring_func": "sigmoid",
+            "norm_topk_prob": True,
+            "n_group": 1,
+            "topk_group": 1,
+            "max_position_embeddings": 128,
+            "layernorm_epsilon": 1e-5,
+            "rope_theta": 1000.0,
+            "swa_rope_theta": 1000.0,
+            "swa_num_attention_heads": 4,
+            "swa_num_key_value_heads": 2,
+            "head_dim": 16,
+            "v_head_dim": 8,
+            "swa_head_dim": 16,
+            "swa_v_head_dim": 8,
+            "partial_rotary_factor": 0.5,
+        }
+        value_scale = 0.5
+        model = mimo_v2_flash.Model(mimo_v2_flash.ModelArgs.from_dict(config))
+        scaled = mimo_v2_flash.Model(
+            mimo_v2_flash.ModelArgs.from_dict(
+                {**config, "attention_value_scale": value_scale}
+            )
+        )
+
+        # A scale on the values is equal to the same scale on v_proj.
+        weights = tree_flatten(scaled.parameters())
+        model.load_weights(
+            [
+                (k, v * value_scale if k.endswith("v_proj.weight") else v)
+                for k, v in weights
+            ]
+        )
+        inputs = mx.array([[0, 1, 2, 3, 4, 5]])
+        self.assertTrue(mx.allclose(model(inputs), scaled(inputs)))
+
+    def test_nemotron_labs_diffusion(self):
+        from mlx_lm.models import nemotron_labs_diffusion
+
+        args = nemotron_labs_diffusion.ModelArgs(
+            model_type="nemotron_labs_diffusion",
+            vocab_size=100,
+            hidden_size=32,
+            num_hidden_layers=2,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-5,
+            tie_word_embeddings=False,
+            rope_parameters={
+                "rope_theta": 10000.0,
+                "llama_4_scaling_beta": 0.5,
+                "original_max_position_embeddings": 512,
+            },
+        )
+        model = nemotron_labs_diffusion.Model(args)
+        self.assertFalse(args.tie_word_embeddings)
+        self.assertIsNot(model.model.embed_tokens.weight, model.lm_head.weight)
+
+        reference = dict(tree_flatten(model.parameters()))
+
+        def check(weights):
+            m = nemotron_labs_diffusion.Model(args)
+            m.load_weights(list(m.sanitize(weights).items()), strict=True)
+            out = m(mx.array([[0, 1, 2]]))
+            self.assertEqual(out.shape, (1, 3, args.vocab_size))
+
+        # Native layout loads unchanged
+        check(dict(reference))
+
+        # NLD checkpoint layout: encoder.* backbone and diffusion_head.*
+        nld_raw = {}
+        for k, v in reference.items():
+            if k.startswith("model."):
+                nld_raw["encoder." + k[len("model.") :]] = v
+            elif k.startswith("lm_head."):
+                nld_raw["diffusion_head." + k[len("lm_head.") :]] = v
+            else:
+                nld_raw[k] = v
+        check(nld_raw)
+
+        # Community repack layout: language_model.* prefix
+        check({f"language_model.{k}": v for k, v in reference.items()})
+
     def test_all_models(self):
         test_configs = [
+            {
+                "model_type": "nemotron_labs_diffusion",
+                "vocab_size": 128,
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-5,
+                "max_position_embeddings": 512,
+                "tie_word_embeddings": False,
+                "rope_parameters": {
+                    "rope_theta": 10000.0,
+                    "llama_4_scaling_beta": 0.5,
+                    "original_max_position_embeddings": 512,
+                },
+            },
+            {
+                "model_type": "mimo_v2",
+                "vocab_size": 1000,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 96,
+                "v_head_dim": 64,
+                "swa_num_attention_heads": 4,
+                "swa_num_key_value_heads": 2,
+                "swa_head_dim": 96,
+                "swa_v_head_dim": 64,
+                "swa_rope_theta": 1000.0,
+                "sliding_window_size": 32,
+                "add_full_attention_sink_bias": False,
+                "add_swa_attention_sink_bias": True,
+                "hybrid_layer_pattern": [0, 1, 1, 0],
+                "moe_layer_freq": [0, 1, 1, 1],
+                "n_routed_experts": 8,
+                "num_experts_per_tok": 2,
+                "n_group": 1,
+                "topk_group": 1,
+                "norm_topk_prob": True,
+                "topk_method": "noaux_tc",
+                "partial_rotary_factor": 0.334,
+                "attention_bias": False,
+                "attention_value_scale": 0.707,
+                "layernorm_epsilon": 1e-5,
+                "max_position_embeddings": 1000,
+                "rope_theta": 1000.0,
+            },
             {
                 "model_type": "afm7",
                 "vocab_size": 1000,
@@ -3551,6 +5895,45 @@ class TestModels(unittest.TestCase):
                 "attention_bias": False,
             },
             {
+                "model_type": "longcat2",
+                "attention_method": "MLA",
+                "zero_expert_type": "identity",
+                "hidden_size": 128,
+                "ffn_hidden_size": 128,
+                "moe_topk": 2,
+                "expert_ffn_hidden_size": 128,
+                "n_routed_experts": 2,
+                "zero_expert_num": 2,
+                "num_layers": 4,
+                "num_hidden_layers": 4,
+                "vocab_size": 1000,
+                "max_position_embeddings": 1000,
+                "num_attention_heads": 4,
+                "kv_lora_rank": 16,
+                "q_lora_rank": 16,
+                "qk_rope_head_dim": 8,
+                "qk_nope_head_dim": 8,
+                "v_head_dim": 8,
+                "routed_scaling_factor": 1.0,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 1000,
+                "mla_scale_q_lora": True,
+                "mla_scale_kv_lora": True,
+                "attention_bias": False,
+                "use_longcat_dsa": True,
+                "index_head_dim": 8,
+                "index_n_heads": 2,
+                "index_topk": 4,
+                "index_init_tokens": 1,
+                "index_local_tokens": 2,
+                "index_k_norm_type": "rms",
+                "cli_factor": 2,
+                "oe_vocab_size_ratio": 2.5,
+                "oe_neighbor_num": 5,
+                "oe_split_num": 4,
+                "eos_token_id": 2,
+            },
+            {
                 "model_type": "mimo",
                 "hidden_size": 128,
                 "num_hidden_layers": 4,
@@ -3676,6 +6059,28 @@ class TestModels(unittest.TestCase):
                 },
                 "num_hidden_layers": 4,
                 "vocab_size": 1000,
+            },
+            {
+                "model_type": "sarvam_moe",
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "intermediate_size": 256,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "rms_norm_eps": 1e-6,
+                "head_dim": 32,
+                "vocab_size": 1000,
+                "num_experts": 4,
+                "num_shared_experts": 1,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 64,
+                "first_k_dense_replace": 1,
+                "rope_theta": 1000.0,
+                "max_position_embeddings": 1000,
+                "tie_word_embeddings": False,
+                "use_qk_norm": True,
+                "moe_router_enable_expert_bias": True,
+                "routed_scaling_factor": 2.5,
             },
             {
                 "model_type": "seed_oss",
@@ -3829,6 +6234,26 @@ class TestModels(unittest.TestCase):
                 "vocab_size": 1000,
             },
             {
+                "model_type": "zamba2",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 8,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "mamba_d_conv": 4,
+                "mamba_d_state": 16,
+                "mamba_expand": 2,
+                "n_mamba_heads": 8,
+                "mamba_ngroups": 1,
+                "hybrid_layer_ids": [2, 5],
+                "adapter_rank": 32,
+                "num_mem_blocks": 2,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 1000,
+                "max_position_embeddings": 1000,
+                "vocab_size": 1000,
+            },
+            {
                 "model_type": "nanochat",
                 "hidden_size": 1280,
                 "num_hidden_layers": 20,
@@ -3870,6 +6295,40 @@ class TestModels(unittest.TestCase):
                 "layer_group_size": 2,
                 "group_norm_size": 1,
                 "max_position_embeddings": 1000,
+            },
+            {
+                "model_type": "bailing_hybrid",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 256,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "num_shared_experts": 1,
+                "n_group": 2,
+                "topk_group": 1,
+                "first_k_dense_replace": 1,
+                "layer_group_size": 2,
+                "group_norm_size": 4,
+                "vocab_size": 1000,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 1000,
+                "max_position_embeddings": 1000,
+                "routed_scaling_factor": 2.5,
+                "head_dim": 64,
+                "kv_lora_rank": 64,
+                "q_lora_rank": 96,
+                "qk_rope_head_dim": 16,
+                "qk_nope_head_dim": 32,
+                "v_head_dim": 32,
+                "rope_interleave": True,
+                "partial_rotary_factor": 0.5,
+                "use_qk_norm": True,
+                "score_function": "sigmoid",
+                "norm_topk_prob": True,
+                "moe_router_enable_expert_bias": True,
             },
             {
                 "model_type": "qwen3_next",
@@ -4086,6 +6545,7 @@ class TestModels(unittest.TestCase):
                 "swa_head_dim": 128,
                 "swa_v_head_dim": 64,
                 "partial_rotary_factor": 0.5,
+                "attention_value_scale": 0.707,
             },
             {
                 "model_type": "rwkv7",
@@ -4152,6 +6612,30 @@ class TestModels(unittest.TestCase):
                 "max_position_embeddings": 1000,
             },
             {
+                "model_type": "minimax_m3_vl",
+                "vocab_size": 128,
+                "num_hidden_layers": 4,
+                "text_config": {
+                    "model_type": "minimax_m3_vl",
+                    "vocab_size": 128,
+                    "hidden_size": 64,
+                    "intermediate_size": 32,
+                    "dense_intermediate_size": 64,
+                    "shared_intermediate_size": 32,
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "rotary_dim": 8,
+                    "num_local_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "moe_layer_freq": [0, 0, 1, 1],
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 1000.0,
+                    "max_position_embeddings": 1000,
+                },
+            },
+            {
                 "model_type": "talkie",
                 "vocab_size": 1000,
                 "hidden_size": 128,
@@ -4183,6 +6667,32 @@ class TestModels(unittest.TestCase):
                     "full_attention",
                 ],
             },
+            {
+                # full_attention_interval == num_hidden_layers exercises both
+                # a GDN (linear) cache and a KV cache in one forward.
+                "model_type": "interns2_mobius",
+                "hidden_size": 64,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "linear_num_value_heads": 4,
+                "linear_num_key_heads": 2,
+                "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 8,
+                "num_experts_per_tok": 4,
+                "num_blocks": 2,
+                "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 1000,
+                "rope_theta": 1e7,
+                "partial_rotary_factor": 0.25,
+                "max_position_embeddings": 1000,
+                "full_attention_interval": 4,
+            },
         ]
         for config in test_configs:
             model_type = config["model_type"]
@@ -4196,6 +6706,83 @@ class TestModels(unittest.TestCase):
                     config["vocab_size"],
                     config["num_hidden_layers"],
                 )
+
+    def test_minimax_m3_vl(self):
+        from mlx_lm.generate import _merge_caches
+        from mlx_lm.models import minimax_m3_vl
+
+        blk, topk = 4, 2
+        budget = blk * topk
+        base = {
+            "model_type": "minimax_m3_vl",
+            "vocab_size": 64,
+            "hidden_size": 64,
+            "intermediate_size": 32,
+            "dense_intermediate_size": 32,
+            "shared_intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "rotary_dim": 8,
+            "num_local_experts": 4,
+            "num_experts_per_tok": 2,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 1000.0,
+            "max_position_embeddings": 512,
+            "mlp_layer_types": ["dense", "sparse"],
+            "layer_types": ["full_attention", "minimax_m3_sparse"],
+            "index_n_heads": 2,
+            "index_head_dim": 8,
+            "index_block_size": blk,
+            "index_topk_blocks": topk,
+            "index_local_blocks": 1,
+        }
+
+        def build(**overrides):
+            config = {
+                "model_type": "minimax_m3_vl",
+                "text_config": {**base, **overrides},
+            }
+            return minimax_m3_vl.Model(minimax_m3_vl.ModelArgs.from_dict(config))
+
+        model = build()
+        self.assertEqual([l.is_moe for l in model.layers], [False, True])
+        self.assertEqual(
+            [l.self_attn.is_sparse_attn for l in model.layers], [False, True]
+        )
+
+        # The published config nests the same values.
+        nested = build(
+            layer_types=None,
+            index_block_size=None,
+            sparse_attention_config={
+                "use_sparse_attention": True,
+                "sparse_num_index_heads": 2,
+                "sparse_index_dim": 8,
+                "sparse_block_size": blk,
+                "sparse_topk_blocks": topk,
+                "sparse_local_block": 1,
+                "sparse_attention_freq": [0, 1],
+            },
+        )
+        self.assertEqual(
+            [l.self_attn.is_sparse_attn for l in nested.layers], [False, True]
+        )
+
+        dense = build(index_block_size=None)
+        model.update(dense.parameters())
+        for n in (budget, budget + blk):
+            x = mx.arange(n)[None] % base["vocab_size"]
+            same = bool(mx.allclose(model(x), dense(x), atol=1e-5))
+            self.assertEqual(same, n <= budget, f"length {n}")
+
+        # A batched cache holds a per-row offset array and advances it in place.
+        n = budget * 5
+        ids = mx.arange(n)[None] % base["vocab_size"]
+        want = model(ids)
+        got = model(ids, cache=_merge_caches([model.make_cache()]))
+        self.assertTrue(mx.allclose(got, want, atol=1e-5))
 
     def test_llama4_chunked_kv_cache(self):
         self._on_cpu()
@@ -4248,6 +6835,31 @@ class TestModels(unittest.TestCase):
         step = mx.concatenate(step, axis=1)
 
         self.assertTrue(mx.allclose(full, step, atol=1e-3, rtol=1e-3))
+
+    def test_interns2_mobius_router_topk(self):
+        from mlx_lm.models.interns2_mobius import router_topk
+
+        k = 4
+        for rows, n in [(1, 8), (16, 32), (128, 64)]:
+            logits = mx.random.normal(shape=(rows, n))
+            # Duplicate the first columns so tied logits exercise the tie-break.
+            logits = mx.concatenate([logits, logits[:, :4]], axis=-1)
+
+            k_inds, k_scores = router_topk(logits, k, use_kernel=True)
+            o_inds, o_scores = router_topk(logits, k, use_kernel=False)
+
+            # A tie straddling the k-boundary is picked either way (both are
+            # correct), so the index sets can differ; the selected *logit
+            # values* and their softmax weights are the invariant.
+            k_vals = mx.sort(mx.take_along_axis(logits, k_inds, axis=-1), axis=-1)
+            o_vals = mx.sort(mx.take_along_axis(logits, o_inds, axis=-1), axis=-1)
+            self.assertTrue(mx.allclose(k_vals, o_vals, atol=1e-6))
+            self.assertTrue(
+                mx.allclose(
+                    mx.sort(k_scores, axis=-1), mx.sort(o_scores, axis=-1), atol=1e-6
+                )
+            )
+            self.assertEqual(k_inds.dtype, mx.uint32)
 
     def test_ssm(self):
         # On the GPU, so the fused kernel is what's checked (on the CPU
@@ -4337,6 +6949,7 @@ class TestModels(unittest.TestCase):
         dt_bias = mx.random.normal(shape=(num_heads,))
         A_log = mx.random.normal(shape=(num_heads,))
         D = mx.random.normal(shape=(num_heads,))
+        state = mx.random.normal(shape=(batch_size, num_heads, head_dim, state_dim))
         out, out_state = ssm_attn(
             hidden_states[:, :-pad],
             A_log,
@@ -4345,6 +6958,7 @@ class TestModels(unittest.TestCase):
             D,
             dt[:, :-pad],
             dt_bias,
+            state,
         )
         mask = mx.array([[True] * seq_len + [False] * pad])
         lengths = mx.array([seq_len])
@@ -4356,6 +6970,7 @@ class TestModels(unittest.TestCase):
             D,
             dt,
             dt_bias,
+            state,
             mask=mask,
             lengths=lengths,
         )
@@ -4655,6 +7270,278 @@ class TestModels(unittest.TestCase):
         from_chunked = model(last, cache=chunked_cache)
         from_oneshot = model(last, cache=oneshot_cache)
         self.assertTrue(mx.allclose(from_chunked, from_oneshot, rtol=1e-4, atol=1e-4))
+
+    def encoder_model_test_runner(self, model, model_type, vocab_size, num_layers):
+        self.assertEqual(len(model.layers), num_layers)
+        self.assertEqual(model.model_type, model_type)
+
+        for t in [mx.float32, mx.float16]:
+            model.update(tree_map(lambda p: p.astype(t), model.parameters()))
+
+            inputs = mx.array([[0, 5, 6, 2]])
+            outputs = model(inputs)
+            self.assertEqual(outputs.shape, (1, 4, vocab_size))
+            self.assertEqual(outputs.dtype, t)
+
+            out = model.encode(inputs, output_hidden_states=True)
+            self.assertEqual(out.hidden_states.shape[0], num_layers + 1)
+            self.assertEqual(out.last_hidden_state.dtype, t)
+
+        outputs = model(mx.array([[0, 5, 6, 2], [0, 7, 8, 2]]))
+        self.assertEqual(outputs.shape, (2, 4, vocab_size))
+
+        copy.deepcopy(model)
+
+    def test_esmc(self):
+        from mlx_lm.models import esmc
+
+        args = esmc.ModelArgs(
+            model_type="esmc",
+            vocab_size=64,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_hidden_layers=4,
+        )
+        model = esmc.Model(args)
+        self.encoder_model_test_runner(
+            model, args.model_type, args.vocab_size, args.num_hidden_layers
+        )
+
+        # Pre-alignment field names, still carried by published checkpoints.
+        legacy = esmc.ModelArgs.from_dict({"d_model": 64, "n_heads": 4, "n_layers": 4})
+        self.assertEqual(legacy.hidden_size, args.hidden_size)
+        self.assertEqual(legacy.ffn_hidden, args.ffn_hidden)
+        self.assertEqual(esmc.ModelArgs(intermediate_size=128).ffn_hidden, 128)
+
+        ids, mask = esmc.batch_encode(["AC", "A"])
+        self.assertEqual(ids.tolist(), [[0, 5, 23, 2], [0, 5, 2, esmc.PAD_ID]])
+        self.assertEqual(mask.tolist(), [[1, 1, 1, 1], [1, 1, 1, 0]])
+
+        # Published "port" layout, with q/k/v and gate/up fused along dim 0.
+        named = model.sanitize(
+            {
+                "esmc.embed_tokens.weight": mx.zeros((1, 2)),
+                "esmc.norm.weight": mx.zeros((2,)),
+                "esmc.layers.0.input_layernorm.bias": mx.zeros((2,)),
+                "esmc.layers.0.post_attention_layernorm.bias": mx.zeros((2,)),
+                "esmc.layers.0.self_attn.q_norm.weight": mx.zeros((2,)),
+                "esmc.layers.0.self_attn.k_norm.weight": mx.zeros((2,)),
+                "esmc.layers.0.self_attn.o_proj.weight": mx.zeros((2, 2)),
+                "esmc.layers.0.self_attn.q_proj.weight": mx.zeros((2, 2)),
+                "esmc.layers.0.self_attn.k_proj.weight": mx.zeros((2, 2)),
+                "esmc.layers.0.self_attn.v_proj.weight": mx.zeros((2, 2)),
+                "esmc.layers.0.mlp.gate_proj.weight": mx.zeros((3, 2)),
+                "esmc.layers.0.mlp.up_proj.weight": mx.zeros((3, 2)),
+                "esmc.layers.0.mlp.down_proj.weight": mx.zeros((2, 3)),
+                "lm_head.dense.bias": mx.zeros((2,)),
+                "lm_head.layer_norm.bias": mx.zeros((2,)),
+                "lm_head.decoder.bias": mx.zeros((1,)),
+            }
+        )
+        b = "esmc.transformer.blocks.0."
+        self.assertEqual(
+            sorted(named),
+            sorted(
+                ["esmc.embed.weight", "esmc.transformer.norm.weight"]
+                + [f"lm_head.{i}.bias" for i in (0, 2, 3)]
+                + [
+                    b + k
+                    for k in (
+                        "attn.ln_qkv.bias",
+                        "ffn.ln.bias",
+                        "attn.q_ln.weight",
+                        "attn.k_ln.weight",
+                        "attn.out_proj.weight",
+                        "attn.qkv.weight",
+                        "ffn.fc1.weight",
+                        "ffn.fc2.weight",
+                    )
+                ]
+            ),
+        )
+        self.assertEqual(named[b + "attn.qkv.weight"].shape, (6, 2))
+        self.assertEqual(named[b + "ffn.fc1.weight"].shape, (6, 2))
+
+    def test_esmc_sae(self):
+        from mlx_lm.models import esmc, esmc_sae
+
+        sae = esmc_sae.SaeLayer(d_model=64, codebook_dim=128, k=4, layer=2)
+        sae.W_enc = mx.random.normal((64, 128))
+        sae.W_dec = mx.random.normal((128, 64))
+
+        features = sae(mx.random.normal((2, 5, 64)))
+        self.assertEqual(features.shape, (2, 5, 128))
+        self.assertTrue(mx.all(mx.sum(features > 0, axis=-1) <= sae.k))
+        self.assertEqual(sae.reconstruct(features).shape, (2, 5, 64))
+
+        model = esmc.Model(
+            esmc.ModelArgs(hidden_size=64, num_attention_heads=4, num_hidden_layers=4)
+        )
+        model.add_sae_layers([sae])
+        out = model.encode(mx.array([[0, 5, 6, 2]]))
+        self.assertEqual(out.sae_outputs[2].shape, (1, 4, 128))
+        # Only the SAE's own layer is collected when hidden states are not asked for.
+        self.assertIsNone(out.hidden_states)
+
+    def test_esmfold2(self):
+        from mlx_lm.models import esmc, esmfold2
+
+        n_tokens, n_atoms, d_inputs = 6, 12, 71
+        config = {
+            "d_pair": 8,
+            "d_single": 8,
+            "lm_d_model": 8,
+            "lm_num_layers": 2,
+            "inputs": {
+                "d_inputs": d_inputs,
+                "atom_encoder": {
+                    "d_atom": 16,
+                    "d_token": 8,
+                    "n_blocks": 1,
+                    "n_heads": 2,
+                    "swa_window_size": 8,
+                    "expansion_ratio": 2,
+                    "spatial_rope_base_frequency": 20.0,
+                    "n_spatial_rope_pairs_per_axis": 1,
+                    "n_uid_rope_pairs": 1,
+                    "uid_rope_base_frequency": 10000.0,
+                },
+            },
+            "folding_trunk": {"n_layers": 1},
+            "lm_encoder": {"n_layers": 1, "enabled": True},
+            "parcae": {"coda_n_layers": 1},
+            "structure_head": {
+                "distogram_bins": 4,
+                "diffusion_module": {
+                    "c_atom": 16,
+                    "c_token": 8,
+                    "c_z": 8,
+                    "c_s_inputs": d_inputs,
+                    "sigma_data": 16.0,
+                    "fourier_dim": 8,
+                    "atom_num_blocks": 1,
+                    "atom_num_heads": 2,
+                    "token_num_blocks": 1,
+                    "token_num_heads": 2,
+                    "transition_multiplier": 2,
+                },
+            },
+            "confidence_head": {
+                "enabled": True,
+                "distogram_bins": 4,
+                "num_plddt_bins": 4,
+                "num_pae_bins": 4,
+                "num_pde_bins": 4,
+                "folding_trunk": {"n_layers": 1},
+            },
+        }
+        model = esmfold2.ESMFold2Model(config)
+        model._esmc = esmc.Model(
+            esmc.ModelArgs(hidden_size=8, num_attention_heads=2, num_hidden_layers=2)
+        )
+        model.eval()
+
+        atoms_per_token = n_atoms // n_tokens
+        a2t = mx.repeat(mx.arange(n_tokens), atoms_per_token)[None]
+        chains = mx.array([[0] * 3 + [1] * 3])
+        feats = {
+            "token_index": mx.arange(n_tokens)[None],
+            "residue_index": mx.arange(n_tokens)[None],
+            "asym_id": chains,
+            "entity_id": chains,
+            "sym_id": mx.zeros((1, n_tokens), mx.int32),
+            "mol_type": mx.zeros((1, n_tokens), mx.int32),
+            "res_type": mx.arange(n_tokens)[None] + 4,
+            "input_ids": mx.arange(n_tokens)[None] + 4,
+            "token_bonds": mx.zeros((1, n_tokens, n_tokens, 1)),
+            "token_attention_mask": mx.ones((1, n_tokens), mx.bool_),
+            "ref_pos": mx.random.normal((1, n_atoms, 3)),
+            "ref_element": mx.full((1, n_atoms), 6, mx.int32),
+            "ref_charge": mx.zeros((1, n_atoms)),
+            "ref_atom_name_chars": mx.ones((1, n_atoms, 4), mx.int32),
+            "ref_space_uid": a2t,
+            "atom_attention_mask": mx.ones((1, n_atoms), mx.bool_),
+            "atom_to_token": a2t,
+            "distogram_atom_idx": (mx.arange(n_tokens) * atoms_per_token)[None],
+        }
+
+        for samples in (1, 3):
+            out = model.fold(
+                feats,
+                num_loops=1,
+                num_sampling_steps=2,
+                num_diffusion_samples=samples,
+                return_confidence=True,
+            )
+            mx.eval(out)
+            self.assertEqual(out["sample_atom_coords"].shape, (samples, n_atoms, 3))
+            self.assertEqual(out["plddt"].shape, (samples, n_tokens))
+            self.assertEqual(out["ptm"].shape, (samples,))
+            self.assertEqual(out["pair_chains_iptm"].shape, (samples, 2, 2))
+        self.assertEqual(out["distogram_logits"].shape, (1, n_tokens, n_tokens, 4))
+
+        # Chunking the pair transitions must not change the trunk output.
+        z0 = mx.zeros((1, n_tokens, n_tokens, config["d_pair"]))
+        full = model.trunk(feats, z0=z0, num_loops=1)[0]
+        model.set_chunk_size(2)
+        chunked = model.trunk(feats, z0=z0, num_loops=1)[0]
+        self.assertTrue(mx.allclose(full, chunked, atol=1e-4))
+
+    def test_esmfold2_port_layout_sanitize(self):
+        from mlx_lm.models.esmfold2 import sanitize_esmfold2
+
+        tt = "structure_head.token_transformer.layers.0."
+        cond = "structure_head.conditioning.single_transition_0.mlp."
+        out = sanitize_esmfold2(
+            {
+                "input_embedder.pair_init_1.weight": mx.zeros((2, 2)),
+                "parcae.log_state_decay": mx.zeros((2,)),
+                "language_model.layer_weights": mx.zeros((2,)),
+                "folding_trunk.layers.0.tri_mul_in.proj_gate.weight": mx.zeros((2, 2)),
+                cond + "gate_up_proj.weight": mx.zeros((4, 2)),
+                tt + "self_attn.q_proj.weight": mx.zeros((2, 2)),
+                tt + "self_attn.k_proj.weight": mx.zeros((2, 2)),
+                tt + "self_attn.v_proj.weight": mx.zeros((2, 2)),
+                tt + "mlp.gate_up_proj.weight": mx.zeros((4, 2)),
+            }
+        )
+        dm = "structure_head.diffusion_module."
+        self.assertEqual(
+            sorted(out),
+            sorted(
+                [
+                    "z_init_1.weight",
+                    "parcae_log_a",
+                    "language_model.base_z_combine",
+                    "folding_trunk.blocks.0.tri_mul_in.proj_gate.weight",
+                    dm + "conditioning.s_transitions.0.a_proj.weight",
+                    dm + "conditioning.s_transitions.0.b_proj.weight",
+                    dm + "token_transformer.attn_blocks.0.q_proj.weight",
+                    dm + "token_transformer.attn_blocks.0.kv_proj.weight",
+                    dm + "token_transformer.transition_blocks.0.lin_swish.weight",
+                ]
+            ),
+        )
+        kv = dm + "token_transformer.attn_blocks.0.kv_proj.weight"
+        self.assertEqual(out[kv].shape, (4, 2))
+        a_proj = dm + "conditioning.s_transitions.0.a_proj.weight"
+        self.assertEqual(out[a_proj].shape, (2, 2))
+        # A native-layout checkpoint only loses the `._engine.` trimul level.
+        engine = "folding_trunk.blocks.0.tri_mul_in._engine.proj_gate.weight"
+        native = {engine: mx.zeros((2, 2))}
+        self.assertEqual(
+            list(sanitize_esmfold2(native)),
+            ["folding_trunk.blocks.0.tri_mul_in.proj_gate.weight"],
+        )
+
+    def test_esmfold2_config_field_names(self):
+        from mlx_lm.models import esmfold2
+
+        self.assertEqual(esmfold2._get({"d_pair": 8}, "d_pair", "x"), 8)
+        self.assertEqual(esmfold2._get({"x": 8}, "d_pair", "x"), 8)
+        self.assertEqual(esmfold2._get({}, "d_pair", "x", 256), 256)
+        with self.assertRaises(KeyError):
+            esmfold2._get({}, "d_pair", "pairwise_hidden_size")
 
 
 class TestVLSanitize(unittest.TestCase):
