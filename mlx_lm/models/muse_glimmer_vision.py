@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 # Vision tower for Muse Glimmer (muse_glimmer) image inputs.
 #
 # Ported from transformers 5.x modeling_muse_glimmer.py (Qwen2.5-VL-style
@@ -17,25 +19,51 @@ import numpy as np
 
 @dataclass
 class VisionConfig:
+    # Defaults: transformers' MuseGlimmerVisionConfig (the shipped config
+    # sets every one of these anyway).
     model_type: str = "muse_glimmer"
     hidden_size: int = 1536
-    intermediate_size: int = 4224
-    num_hidden_layers: int = 27
-    num_attention_heads: int = 12
-    hidden_act: str = "gelu_pytorch_tanh"
-    patch_size: int = 16
-    patch_temporal: int = 1
+    intermediate_size: int = 8960
+    num_hidden_layers: int = 50
+    num_attention_heads: int = 16
+    hidden_act: str = "gelu"
+    patch_size: int = 14
+    patch_temporal: int = 2
     merge_size: int = 2
-    pos_emb_height: int = 64
-    pos_emb_width: int = 64
+    pos_emb_height: int = 32
+    pos_emb_width: int = 32
     layer_norm_eps: float = 1e-5
     layer_types: list = field(default_factory=list)
     rope_theta: float = 10000.0
 
+    def __post_init__(self):
+        if not self.layer_types:
+            n = self.num_hidden_layers
+            self.layer_types = [
+                (
+                    "full_attention"
+                    if (i + 1) % 4 == 0 or i == n - 1
+                    else "window_attention"
+                )
+                for i in range(n)
+            ]
+
     @classmethod
     def from_dict(cls, params: dict) -> "VisionConfig":
         names = cls.__dataclass_fields__.keys()
-        return cls(**{k: v for k, v in params.items() if k in names})
+        args = {k: v for k, v in params.items() if k in names}
+        rope = params.get("rope_parameters") or {}
+        if "rope_theta" in rope:
+            args.setdefault("rope_theta", rope["rope_theta"])
+        return cls(**args)
+
+
+def _activation(name: str):
+    if name == "gelu":
+        return nn.gelu
+    if name in ("gelu_pytorch_tanh", "gelu_new", "gelu_fast"):
+        return nn.gelu_approx
+    raise ValueError(f"Unsupported vision activation: {name}")
 
 
 def get_cu_seqlens(grid_thw: np.ndarray) -> mx.array:
@@ -56,7 +84,9 @@ def get_position_ids(grid_thw: np.ndarray) -> np.ndarray:
     return np.concatenate(out, axis=0)
 
 
-def get_window_index(grid_thw: np.ndarray, window_size: int, patch_size: int) -> tuple[mx.array, mx.array]:
+def get_window_index(
+    grid_thw: np.ndarray, window_size: int, patch_size: int
+) -> tuple[mx.array, mx.array]:
     """Qwen2.5-VL-style window reorder: `window_index` gathers tokens into
     window-contiguous order, `cu_window_seqlens` are the resulting window
     boundaries (`spatial_merge_size=1` here too, so `vit_merger_window_size`
@@ -69,7 +99,11 @@ def get_window_index(grid_thw: np.ndarray, window_size: int, patch_size: int) ->
         pad_h, pad_w = (-h) % win, (-w) % win
         nh, nw = (h + pad_h) // win, (w + pad_w) // win
         padded = np.pad(index, ((0, 0), (0, pad_h), (0, pad_w)), constant_values=-100)
-        padded = padded.reshape(t, nh, win, nw, win).transpose(0, 1, 3, 2, 4).reshape(t, nh * nw, win, win)
+        padded = (
+            padded.reshape(t, nh, win, nw, win)
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(t, nh * nw, win, win)
+        )
         seqlens = (padded != -100).sum(axis=(2, 3)).reshape(-1)
         flat = padded.reshape(-1)
         window_index.append(flat[flat != -100] + next_id)
@@ -80,7 +114,9 @@ def get_window_index(grid_thw: np.ndarray, window_size: int, patch_size: int) ->
     return mx.array(window_index), mx.array(cu_window_seqlens)
 
 
-def _axis_taps_weights(index: np.ndarray, size: np.ndarray, side: int) -> tuple[np.ndarray, np.ndarray]:
+def _axis_taps_weights(
+    index: np.ndarray, size: np.ndarray, side: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Bilinear taps/weights for one axis, `align_corners=False,
     padding="zeros"` (`F.grid_sample`'s convention, which is what Glimmer's
     position-embedding interpolation uses)."""
@@ -95,7 +131,9 @@ def _axis_taps_weights(index: np.ndarray, size: np.ndarray, side: int) -> tuple[
     return taps, weights
 
 
-def get_interpolation_indices_weights(grid_thw: np.ndarray, side: int) -> tuple[mx.array, mx.array]:
+def get_interpolation_indices_weights(
+    grid_thw: np.ndarray, side: int
+) -> tuple[mx.array, mx.array]:
     """Per-patch gather indices/weights resampling the learned `side x side`
     position-embedding table to each image's `(h, w)` grid (raster order,
     `spatial_merge_size=1`): `F.grid_sample(mode="bilinear",
@@ -123,7 +161,9 @@ def get_pixel_shuffle_index(grid_thw: np.ndarray, merge_size: int) -> mx.array:
     indices, offset = [], 0
     for t, h, w in grid_thw:
         t, h, w = int(t), int(h), int(w)
-        perm = np.arange(h * w).reshape(h // merge_size, merge_size, w // merge_size, merge_size)
+        perm = np.arange(h * w).reshape(
+            h // merge_size, merge_size, w // merge_size, merge_size
+        )
         perm = perm.transpose(0, 2, 1, 3).reshape(-1)
         if t > 1:
             perm = (perm[None] + np.arange(t)[:, None] * h * w).reshape(-1)
@@ -137,7 +177,9 @@ def rotate_half(x: mx.array) -> mx.array:
     return mx.concatenate([-x2, x1], axis=-1)
 
 
-def apply_rotary_pos_emb_vision(q: mx.array, k: mx.array, cos: mx.array, sin: mx.array) -> tuple[mx.array, mx.array]:
+def apply_rotary_pos_emb_vision(
+    q: mx.array, k: mx.array, cos: mx.array, sin: mx.array
+) -> tuple[mx.array, mx.array]:
     cos = mx.expand_dims(cos, (0, 2))
     sin = mx.expand_dims(sin, (0, 2))
     q = (q * cos) + (rotate_half(q) * sin)
@@ -158,7 +200,10 @@ class VisionRotaryEmbedding(nn.Module):
     def __call__(self, position_ids: mx.array) -> tuple[mx.array, mx.array]:
         # Computed fresh each call, not stored: an mx.array module attribute
         # is treated as a loadable parameter, and this isn't one.
-        inv_freq = 1.0 / (self.theta ** (mx.arange(0, self.spatial_dim, 2, dtype=mx.float32) / self.spatial_dim))
+        inv_freq = 1.0 / (
+            self.theta
+            ** (mx.arange(0, self.spatial_dim, 2, dtype=mx.float32) / self.spatial_dim)
+        )
         freqs = position_ids[..., None].astype(mx.float32) * inv_freq
         freq_h, freq_w = freqs[:, 0], freqs[:, 1]
         freq_hw = mx.concatenate([freq_h, freq_w], axis=-1)
@@ -178,7 +223,12 @@ class PatchEmbed(nn.Module):
 
     def __call__(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
         embeddings = self.patch_embedding(pixel_values)
-        indices, weights = get_interpolation_indices_weights(grid_thw, self.num_grid_per_side)
+        # Patch (h, w) reads the table at (w, h), as the reference does
+        # (transformers passes grid_thw[:, [0, 2, 1]]): it matters for
+        # non-square images.
+        indices, weights = get_interpolation_indices_weights(
+            grid_thw[:, [0, 2, 1]], self.num_grid_per_side
+        )
         pos = self.position_embedding_table(indices) * weights[:, :, None]
         return embeddings + pos.sum(axis=1).astype(embeddings.dtype)
 
@@ -194,7 +244,9 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
         self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
 
-    def __call__(self, x: mx.array, cu_seqlens: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    def __call__(
+        self, x: mx.array, cu_seqlens: mx.array, cos: mx.array, sin: mx.array
+    ) -> mx.array:
         seq_len = x.shape[0]
         shape = (1, seq_len, self.num_heads, self.head_dim)
         q = self.q_proj(x).reshape(shape)
@@ -218,9 +270,10 @@ class MLP(nn.Module):
         super().__init__()
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
+        self.act = _activation(config.hidden_act)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.fc2(nn.gelu_approx(self.fc1(x)))
+        return self.fc2(self.act(self.fc1(x)))
 
 
 class EncoderLayer(nn.Module):
@@ -231,7 +284,9 @@ class EncoderLayer(nn.Module):
         self.attn = Attention(config)
         self.mlp = MLP(config)
 
-    def __call__(self, x: mx.array, cu_seqlens: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    def __call__(
+        self, x: mx.array, cu_seqlens: mx.array, cos: mx.array, sin: mx.array
+    ) -> mx.array:
         x = x + self.attn(self.norm1(x), cu_seqlens, cos, sin)
         return x + self.mlp(self.norm2(x))
 
@@ -252,23 +307,25 @@ class VisionModel(nn.Module):
 
     def __call__(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
         cu_seqlens = get_cu_seqlens(grid_thw)
-        window_index, cu_window_seqlens = get_window_index(grid_thw, self.window_size, self.config.patch_size)
+        window_index, cu_window_seqlens = get_window_index(
+            grid_thw, self.window_size, self.config.patch_size
+        )
 
         x = self.patch_embedder(pixel_values, grid_thw)
         x = self.ln_pre(x)
         x = x[window_index]
 
-        position_ids = get_position_ids(grid_thw)[:, ::-1].copy() + 1  # Glimmer flips (h, w) -> (w, h), offset 1
+        position_ids = (
+            get_position_ids(grid_thw)[:, ::-1].copy() + 1
+        )  # Glimmer flips (h, w) -> (w, h), offset 1
         position_ids = mx.array(position_ids)[window_index]
         cos, sin = self.rotary_emb(position_ids)
 
-        # [local, local, local, global] repeating by layer, as the text
-        # decoder's layer_types: "full_attention" (cu_seqlens) else windowed.
-        layer_types = self.config.layer_types or (["window_attention"] * 3 + ["full_attention"]) * (
-            len(self.layers) // 4 + 1
-        )
+        layer_types = self.config.layer_types
         for layer, layer_type in zip(self.layers, layer_types):
-            seqlens = cu_seqlens if layer_type == "full_attention" else cu_window_seqlens
+            seqlens = (
+                cu_seqlens if layer_type == "full_attention" else cu_window_seqlens
+            )
             x = layer(x, seqlens, cos, sin)
 
         reverse = mx.argsort(window_index)
@@ -291,7 +348,7 @@ class VisionAdapter(nn.Module):
         super().__init__()
         self.fc1 = nn.Linear(hidden_size, projector_hidden_size, bias=False)
         self.fc2 = nn.Linear(projector_hidden_size, projector_hidden_size, bias=False)
-        self.act = nn.gelu if act == "gelu" else nn.gelu_approx
+        self.act = _activation(act)
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.act(self.fc2(self.act(self.fc1(x))))

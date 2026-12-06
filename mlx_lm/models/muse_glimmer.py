@@ -15,7 +15,7 @@
 #   * "centered" RMSNorm (output = norm(x) * (1 + weight)) on the four
 #     per-block norms; standard RMSNorm on the final norm
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -252,10 +252,12 @@ class MuseGlimmerModel(nn.Module):
             out.append(made[t])
         return out
 
-    def __call__(self, inputs: mx.array, cache=None):
-        h = self.embed_tokens(inputs)
+    def embed(self, inputs: mx.array) -> mx.array:
         # Scaleless RMSNorm on the embeddings (not Gemma's sqrt scaling).
-        h = mx.fast.rms_norm(h, None, self.embed_eps)
+        return mx.fast.rms_norm(self.embed_tokens(inputs), None, self.embed_eps)
+
+    def __call__(self, inputs: mx.array, cache=None, input_embeddings=None):
+        h = self.embed(inputs) if input_embeddings is None else input_embeddings
 
         if cache is None:
             cache = [None] * len(self.layers)
@@ -278,7 +280,10 @@ class Model(nn.Module):
         self.vision_tower = None
         if args.vision_config is not None and args.image_token_id is not None:
             self.vision_tower = VisionModel(VisionConfig.from_dict(args.vision_config))
-            merged_hidden_size = args.vision_config.get("hidden_size", 1536) * self.vision_tower.merge_size**2
+            merged_hidden_size = (
+                args.vision_config.get("hidden_size", 1536)
+                * self.vision_tower.merge_size**2
+            )
             self.vision_adapter = VisionAdapter(
                 args.out_hidden_size or merged_hidden_size,
                 args.projector_hidden_size,
@@ -288,18 +293,14 @@ class Model(nn.Module):
                 args.projector_hidden_size, args.hidden_size, bias=False
             )
 
-    def __call__(self, inputs: mx.array, cache=None, input_embeddings: Optional[mx.array] = None):
-        if input_embeddings is not None:
-            h = input_embeddings
-            h = mx.fast.rms_norm(h, None, self.model.embed_eps)
-            if cache is None:
-                cache = [None] * len(self.model.layers)
-            masks = self.model._masks(h, cache)
-            for layer, c, mask in zip(self.model.layers, cache, masks):
-                h = layer(h, mask, c)
-            out = self.model.norm(h)
-        else:
-            out = self.model(inputs, cache=cache)
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache=None,
+        input_embeddings: Optional[mx.array] = None,
+    ):
+        # input_embeddings: already normalized (embed_with_images).
+        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
         if self.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:
@@ -313,19 +314,29 @@ class Model(nn.Module):
         order `grid_thw` lists the images."""
         features = self.vision_tower(pixel_values, grid_thw)
         features = self.vision_adapter(features)
-        return self.vision_projection(features)
+        features = self.vision_projection(features)
+        # The perception embedding norm: the same scaleless RMSNorm as the
+        # text embeddings, so image rows enter the decoder on that scale.
+        return mx.fast.rms_norm(features, None, self.model.embed_eps)
 
-    def embed_with_images(self, input_ids: mx.array, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
+    def embed_with_images(
+        self, input_ids: mx.array, pixel_values: mx.array, grid_thw: np.ndarray
+    ) -> mx.array:
         """Token embeddings [1, L, H] with the image placeholder rows
         replaced by the image features, in order."""
-        embeds = self.model.embed_tokens(input_ids)
-        embeds = mx.fast.rms_norm(embeds, None, self.model.embed_eps)
+        embeds = self.model.embed(input_ids)
         features = self.image_features(pixel_values, grid_thw)
         mask = (input_ids == self.args.image_token_id)[0]
-        positions = mx.array([i for i, m in enumerate(mask.tolist()) if m], dtype=mx.int32)
+        positions = mx.array(
+            [i for i, m in enumerate(mask.tolist()) if m], dtype=mx.int32
+        )
         if positions.shape[0] != features.shape[0]:
-            raise ValueError(f"{positions.shape[0]} image tokens for {features.shape[0]} image features")
-        return embeds.at[0, positions].add(features.astype(embeds.dtype) - embeds[0, positions])
+            raise ValueError(
+                f"{positions.shape[0]} image tokens for {features.shape[0]} image features"
+            )
+        return embeds.at[0, positions].add(
+            features.astype(embeds.dtype) - embeds[0, positions]
+        )
 
     def sanitize(self, weights):
         out = {}
