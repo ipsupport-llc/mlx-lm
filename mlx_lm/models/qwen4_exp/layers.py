@@ -72,6 +72,17 @@ def _keep_last(x: mx.array, *, n: int, lengths: mx.array | None) -> mx.array:
     return mx.take_along_axis(x, positions, axis=1)
 
 
+def _window_rollback(cache: Any, slot: int, window: mx.array, n: int, xor=None):
+    """Rolls `cache[slot]`, the last `n` steps of `window`, back to the first
+    `keep` new steps (`window` starts with the `n` steps before them)."""
+
+    def restore(keep: int) -> None:
+        kept = mx.contiguous(window[:, keep : keep + n])
+        cache[slot] = kept if xor is None else kept ^ xor
+
+    return restore
+
+
 class MRoPE(nn.Module):
     """RoPE at (t, h, w) positions, the axes interleaved (MRoPE)."""
 
@@ -112,8 +123,11 @@ def image_positions(
     *,
     length: int,
     block: int,
+    sink: list | None = None,
 ) -> Positions | None:
-    """None for text only. `state` keeps the deltas of the last `block - 1` tokens."""
+    """None for text only. `state` keeps the deltas of the last `block - 1` tokens.
+    `sink` (speculative decoding) gets a function that rolls `state` back to
+    the first `keep` of these tokens."""
     prev = state[0] if state is not None else None
     if deltas is None and prev is None:
         return None
@@ -129,6 +143,8 @@ def image_positions(
     if state is not None:
         state[0] = _keep_last(window, n=block - 1, lengths=state.lengths)
         state.advance(length)
+        if sink is not None:
+            sink.append(_window_rollback(state, 0, window, block - 1))
     if not isinstance(offset, int):
         offset = offset[:, None]
     index = (offset + mx.arange(length))[..., None]
@@ -201,6 +217,7 @@ class GatedDeltaNet(nn.Module):
         x: mx.array,
         mask: mx.array | None = None,
         cache: Any | None = None,
+        sink: list | None = None,
     ) -> mx.array:
         B, S, _ = x.shape
         mixed_qkv = self.in_proj_qkv(x)
@@ -229,6 +246,8 @@ class GatedDeltaNet(nn.Module):
         q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
 
         state = cache[1] if cache is not None else None
+        if sink is not None and cache is not None:
+            sink.append(self._rollback(cache, conv_input, (q, k, v, a, b), state, mask))
         out, state = gated_delta_update(
             q,
             k,
@@ -246,6 +265,34 @@ class GatedDeltaNet(nn.Module):
             cache.advance(S)
 
         return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
+
+    def _rollback(self, cache, conv_input, qkvab, state, mask):
+        """Rolls the cache back to the first `keep` tokens of this call: the
+        conv state from its input, the recurrent state recomputed from the
+        state before the call (the projections are not recomputed)."""
+        n_keep = self.conv_kernel_size - 1
+        conv = _window_rollback(cache, 0, conv_input, n_keep)
+
+        def restore(keep: int) -> None:
+            conv(keep)
+            if keep == 0:
+                cache[1] = state
+                return
+            q, k, v, a, b = (t[:, :keep] for t in qkvab)
+            _, cache[1] = gated_delta_update(
+                q,
+                k,
+                v,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                state=state,
+                mask=None if mask is None else mask[:, :keep],
+                use_kernel=not self.training,
+            )
+
+        return restore
 
 
 class QSAIndexer(nn.Module):
@@ -684,7 +731,9 @@ class NGramEmbedding(nn.Module):
         self._sizes = mx.array(sizes, dtype=mx.int64)
         self._offsets = mx.array(offsets, dtype=mx.int64)
 
-    def __call__(self, ids: mx.array, cache: Any | None = None) -> mx.array:
+    def __call__(
+        self, ids: mx.array, cache: Any | None = None, sink: list | None = None
+    ) -> mx.array:
         n, eos = self.ngram_size, self.eos_token_id
         # Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and
         # the zeros that batching puts in a new row read as EOS (no tokens yet).
@@ -695,6 +744,8 @@ class NGramEmbedding(nn.Module):
         history = mx.concatenate([prev, ids], axis=1)
         if cache is not None:
             cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+            if sink is not None:
+                sink.append(_window_rollback(cache, 3, history, n - 1, xor=eos))
 
         tokens = self._ngram_tokens(history.astype(mx.int64))
 
@@ -756,11 +807,12 @@ class PLELayer(nn.Module):
         cache: Any | None = None,
         *,
         mask: mx.array | None = None,
+        sink: list | None = None,
     ) -> mx.array:
         if mask is not None:
             # Padding reads as EOS, like the start of a prompt.
             ids = mx.where(mask, ids, self.ple_embedding.eos_token_id)
-        emb = self.ple_embedding(ids, cache)
+        emb = self.ple_embedding(ids, cache, sink)
 
         key = self.norm_key(self.key_proj(emb))
         key = key.reshape(*key.shape[:-1], self.hc, self.d)
@@ -775,9 +827,11 @@ class PLELayer(nn.Module):
         if mask is not None:
             gated = mx.where(mask[..., None], gated, 0)
 
-        return gated + self._short_conv(self.norm_conv(gated), cache)
+        return gated + self._short_conv(self.norm_conv(gated), cache, sink)
 
-    def _short_conv(self, x: mx.array, cache: Any | None) -> mx.array:
+    def _short_conv(
+        self, x: mx.array, cache: Any | None, sink: list | None = None
+    ) -> mx.array:
         n = self.short_conv_state_len
         state = (
             cache[2]
@@ -787,6 +841,8 @@ class PLELayer(nn.Module):
         full = mx.concatenate([state, x], axis=1)
         if cache is not None:
             cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
+            if sink is not None:
+                sink.append(_window_rollback(cache, 2, full, n))
         return nn.silu(self.conv1d(full))
 
 
@@ -823,16 +879,17 @@ def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, args: TextArgs, *, layer_idx: int):
+    def __init__(self, args: TextArgs, *, layer_idx: int, mtp: bool = False):
+        """`mtp`: the MTP head's layer, full attention without PLE."""
         super().__init__()
-        self.layer_type = args.layer_types[layer_idx]
+        self.layer_type = "full_attention" if mtp else args.layer_types[layer_idx]
         if self.layer_type == "linear_attention":
             self.linear_attn = GatedDeltaNet(args)
         else:
             self.self_attn = Attention(args)
         self.mlp = SparseMoeBlock(args)
         # `ple_layer_ids` counts layers from 1.
-        if layer_idx + 1 in args.ple_layer_ids:
+        if not mtp and layer_idx + 1 in args.ple_layer_ids:
             ple_index = args.ple_layer_ids.index(layer_idx + 1)
             self.ple = PLELayer(args, ple_layer_index=ple_index)
         else:
@@ -847,15 +904,18 @@ class DecoderLayer(nn.Module):
         mask: mx.array | str | None,
         conv_mask: mx.array | None,
         cache: Any | None,
-        ids: mx.array,
+        ids: mx.array | None,
         positions: Positions | None = None,
+        sink: list | None = None,
     ) -> mx.array:
+        """`sink` (speculative decoding) collects functions that roll the
+        recurrent states back to the first `keep` tokens of this call."""
         if self.ple is not None:
-            h = h + self.ple(h, ids, cache, mask=conv_mask)
+            h = h + self.ple(h, ids, cache, mask=conv_mask, sink=sink)
 
         x, inject = self.attn_hyper_connection(h)
         if self.layer_type == "linear_attention":
-            x = self.linear_attn(x, conv_mask, cache)
+            x = self.linear_attn(x, conv_mask, cache, sink)
         else:
             x = self.self_attn(x, mask, cache, positions)
         h = _inject(h, x, inject)

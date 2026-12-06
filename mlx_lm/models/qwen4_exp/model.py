@@ -17,6 +17,7 @@ from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs, VisionArgs
 from mlx_lm.models.qwen4_exp.layers import (
     DecoderLayer,
     GatedResidual,
+    RMSNorm,
     image_positions,
 )
 from mlx_lm.models.qwen4_exp.vision import VisionModel
@@ -86,7 +87,12 @@ class Qwen4ExpModel(nn.Module):
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
         deltas: mx.array | None = None,
+        *,
+        sink: list | None = None,
+        mix: bool = True,
     ) -> mx.array:
+        """`mix=False` returns the hyper-connection streams before the final
+        mixer, [B, S, hc * hidden], which the MTP head reads."""
         h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
         if cache is None:
             cache = [None] * len(self.layers)
@@ -104,14 +110,21 @@ class Qwen4ExpModel(nn.Module):
             attn_cache[0].offset if attn_cache is not None else 0,
             length=h.shape[1],
             block=self.block,
+            sink=sink,
         )
 
         h = mx.tile(h, (1, 1, self.hc))
         for layer, c in zip(self.layers, cache, strict=True):
             h = layer(
-                h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions
+                h,
+                mask=mask,
+                conv_mask=conv_mask,
+                cache=c,
+                ids=ids,
+                positions=positions,
+                sink=sink,
             )
-        return self.hyper_connection_mixer(h)
+        return self.hyper_connection_mixer(h) if mix else h
 
     def position_state(self, cache: list[Any] | None) -> ArraysCache | None:
         if cache is None or cache[self.first_attention] is None:
@@ -121,6 +134,42 @@ class Qwen4ExpModel(nn.Module):
         caches = cache[self.first_attention].caches
         # A prompt cache saved without the position state (before image input).
         return caches[2] if len(caches) > 2 else None
+
+
+class MTP(nn.Module):
+    """The multi-token-prediction head: from the backbone's hyper-connection
+    streams at position t and the token at t+1, the logits for t+2. The
+    streams are normalized together (one RMS over hc * hidden), each joined
+    with the token's embedding, run through one full-attention layer, and
+    merged by the head's own mixer."""
+
+    def __init__(self, args: TextArgs):
+        super().__init__()
+        self.hc = args.hc_count
+        d = args.hidden_size
+        eps = args.rms_norm_eps
+        self.pre_fc_norm_hidden = RMSNorm(self.hc * d, eps=eps)
+        self.pre_fc_norm_embedding = RMSNorm(d, eps=eps)
+        self.fc_embedding = nn.Linear(d, d, bias=False)
+        self.fc_hidden = nn.Linear(d, d, bias=False)
+        self.layers = [
+            DecoderLayer(args, layer_idx=i, mtp=True)
+            for i in range(args.mtp_num_hidden_layers)
+        ]
+        self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
+
+    def __call__(
+        self, hidden: mx.array, embeddings: mx.array, cache: list[Any]
+    ) -> mx.array:
+        B, S, _ = hidden.shape
+        h = self.pre_fc_norm_hidden(hidden).reshape(B, S, self.hc, -1)
+        e = self.pre_fc_norm_embedding(embeddings)
+        # fc([e ; h_s]) for every stream s, as two matmuls.
+        x = (self.fc_hidden(h) + self.fc_embedding(e)[..., None, :]).reshape(B, S, -1)
+        mask = create_attention_mask(x, cache=cache[0][0])
+        for layer, c in zip(self.layers, cache, strict=True):
+            x = layer(x, mask=mask, conv_mask=None, cache=c, ids=None)
+        return x
 
 
 class Model(nn.Module):
@@ -133,6 +182,8 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(
                 args.text.hidden_size, args.text.vocab_size, bias=False
             )
+        # Dropped by `sanitize` when the weights have no head.
+        self.mtp = MTP(args.text) if args.text.mtp_num_hidden_layers > 0 else None
         self._image_prompt = None
 
     def __call__(
@@ -144,10 +195,64 @@ class Model(nn.Module):
         deltas = None
         if input_embeddings is not None and self._image_prompt is not None:
             deltas = self._take_deltas(input_embeddings.shape[1], cache)
-        out = self.model(inputs, cache, input_embeddings, deltas)
+        return self._lm_head(self.model(inputs, cache, input_embeddings, deltas))
+
+    def _lm_head(self, x: mx.array) -> mx.array:
         if self.args.text.tie_word_embeddings:
-            return self.model.embed_tokens.as_linear(out)
-        return self.lm_head(out)
+            return self.model.embed_tokens.as_linear(x)
+        return self.lm_head(x)
+
+    # Self-speculative decoding with the MTP head (generate.mtp_generate_step).
+
+    def backbone(
+        self,
+        inputs: mx.array,
+        cache: list[Any] | None = None,
+        ssm_sink: list | None = None,
+    ) -> mx.array:
+        """The hyper-connection streams before the final mixer, which the MTP
+        head reads. `ssm_sink` collects what `rollback_speculative_cache`
+        needs to roll the recurrent states back."""
+        return self.model(inputs, cache, sink=ssm_sink, mix=False)
+
+    def logits_from_backbone(self, hidden: mx.array) -> mx.array:
+        return self._lm_head(self.model.hyper_connection_mixer(hidden))
+
+    def make_mtp_cache(self) -> list[Any]:
+        # The attention keys and values, then the indexer keys.
+        return [CacheList(KVCache(), KVCache()) for _ in self.mtp.layers]
+
+    def mtp_step(
+        self, hidden: mx.array, tokens: mx.array, mtp_cache: list[Any]
+    ) -> tuple[mx.array, mx.array]:
+        """One MTP forward over S positions. hidden: [B, S, hc * hidden], the
+        backbone's (or a previous mtp_step's) streams at positions p..p+S-1;
+        tokens: [B, S], the tokens at p+1..p+S. Returns the logits for
+        p+2..p+S+1 and the streams to chain another step from. The head's
+        cache counts its own positions (text RoPE)."""
+        h = self.mtp(hidden, self.model.embed_tokens(tokens), mtp_cache)
+        return self._lm_head(self.mtp.hyper_connection_mixer(h)), h
+
+    def rollback_speculative_cache(
+        self, caches: list[Any], sink: list, keep: int, block_size: int
+    ) -> None:
+        """Rewind the caches after a backbone forward over `block_size` tokens
+        of which the first `keep` are kept: the attention and indexer caches
+        trim, the recurrent states (deltanet, PLE, image positions) roll back
+        with what that forward put in `sink`. One sequence."""
+        trim = block_size - keep
+        if trim == 0:
+            return
+        for c in caches:
+            for inner in getattr(c, "caches", (c,)):
+                if inner.is_trimmable():
+                    inner.trim(trim)
+                elif inner.lengths is not None or inner.left_padding is not None:
+                    raise ValueError(
+                        "rollback_speculative_cache supports single-sequence caches only"
+                    )
+        for restore in sink:
+            restore(keep)
 
     def _take_deltas(self, n: int, cache: list[Any] | None) -> mx.array:
         prompt = self._image_prompt
