@@ -229,7 +229,8 @@ class Model(nn.Module):
         backbone's (or a previous mtp_step's) streams at positions p..p+S-1;
         tokens: [B, S], the tokens at p+1..p+S. Returns the logits for
         p+2..p+S+1 and the streams to chain another step from. The head's
-        cache counts its own positions (text RoPE)."""
+        cache counts its own positions (text RoPE): image prompts would need
+        the mRoPE deltas here (mtp_generate_step takes no input_embeddings)."""
         h = self.mtp(hidden, self.model.embed_tokens(tokens), mtp_cache)
         return self._lm_head(self.mtp.hyper_connection_mixer(h)), h
 
@@ -247,7 +248,10 @@ class Model(nn.Module):
             for inner in getattr(c, "caches", (c,)):
                 if inner.is_trimmable():
                     inner.trim(trim)
-                elif inner.lengths is not None or inner.left_padding is not None:
+                elif (
+                    getattr(inner, "lengths", None) is not None
+                    or getattr(inner, "left_padding", None) is not None
+                ):
                     raise ValueError(
                         "rollback_speculative_cache supports single-sequence caches only"
                     )
