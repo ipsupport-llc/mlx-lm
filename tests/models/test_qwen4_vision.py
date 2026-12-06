@@ -136,6 +136,31 @@ class TestQwen4Vision(unittest.TestCase):
         # Decoding after the image keeps its shifted positions.
         self.assertTrue(mx.allclose(step, ref_step, atol=1e-4).item())
 
+    def test_quantized_tower(self):
+        # A tower quantized by a custom predicate takes float pixels.
+        import copy
+
+        import mlx.nn as nn
+
+        rng = np.random.default_rng(0)
+        pixels = mx.array(rng.standard_normal((3, 64, 96)).astype(np.float32))
+        tower = self.model.model.vision_tower
+        ref = tower(pixels)
+        quantized = copy.deepcopy(tower)
+        nn.quantize(
+            quantized,
+            group_size=32,
+            bits=8,
+            class_predicate=lambda _, m: hasattr(m, "to_quantized")
+            and m.weight.shape[-1] % 32 == 0,
+        )
+        self.assertTrue(hasattr(quantized.patch_embed.proj, "scales"))
+        out = quantized(pixels)
+        cos = (out * ref).sum(-1) / (
+            mx.linalg.norm(out, axis=-1) * mx.linalg.norm(ref, axis=-1)
+        )
+        self.assertGreater(cos.min().item(), 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()

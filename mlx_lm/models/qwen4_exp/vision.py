@@ -103,7 +103,8 @@ class VisionModel(nn.Module):
         x = pixels.reshape(C, gh // M, M, P, gw // M, M, P)
         x = x.transpose(1, 4, 2, 5, 0, 3, 6)[..., None, :, :]
         x = mx.broadcast_to(x, x.shape[:5] + (T, P, P)).reshape(gh * gw, -1)
-        h = self.patch_embed(x.astype(self.patch_embed.proj.weight.dtype))
+        # The bias: a quantized proj's weight is packed uint32.
+        h = self.patch_embed(x.astype(self.patch_embed.proj.bias.dtype))
 
         shape = (gh // M, gw // M, M, M)
         rows = mx.broadcast_to(mx.arange(gh).reshape(gh // M, 1, M, 1), shape)
