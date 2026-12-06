@@ -1225,8 +1225,10 @@ def mtp_generate_step(
         # decoding quantizes the KV cache: it quantizes there exactly.
         if kv_bits is None or kv_cache_quantized(cache):
             return None
-        offset = next(c.offset for c in cache if c.is_trimmable())
-        return max(0, quantized_kv_start - offset - 1)
+        # Caches that never quantize (Qwen4's per-layer CacheList): no limit.
+        if not any(hasattr(c, "to_quantized") for c in cache):
+            return None
+        return max(0, quantized_kv_start - _cache_offset(cache) - 1)
 
     def _feed_head(hidden, tokens):
         # Only the head's cache is used (and evaluated): its logits aren't.

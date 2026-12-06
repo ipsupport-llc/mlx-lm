@@ -52,6 +52,8 @@ class TextArgs(BaseModelArgs):
     output_gate_type: str | None = None
     hidden_act: str = "silu"
     tie_word_embeddings: bool = False
+    # The MTP head's layers (mtp.*); dropped when the weights have none.
+    mtp_num_hidden_layers: int = 0
     # QSA reads only the picked keys (False: masked dense attention over all keys).
     sparse_attention: bool = True
     # Without the Metal kernel, prefill reads the picked keys from this cache length on.
