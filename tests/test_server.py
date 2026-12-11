@@ -27,6 +27,7 @@ from mlx_lm.generate import (
 from mlx_lm.models.cache import (
     CacheList,
     KVCache,
+    PromptTrie,
     QuantizedKVCache,
     QuantizedRotatingKVCache,
     RotatingKVCache,
@@ -2706,6 +2707,27 @@ class TestLRUPromptCache(unittest.TestCase):
         c, t = cache.fetch_nearest_cache(model, [3, 4])
         self.assertEqual(c, None)
         self.assertEqual(t, [3, 4])
+
+
+class TestPromptTrie(unittest.TestCase):
+    def test_search_finds_the_shortest_longer_entry(self):
+        trie = PromptTrie()
+        model = "test"
+        long_tail = list(range(100, 20_100))
+        trie.add(model, [1, 2, 3, 4, 5], "deep")
+        trie.add(model, [1, 2, 6, 7], "shallow")
+        trie.add(model, [1, 2, *long_tail], "long")
+
+        result = trie.search(model, [1, 2, 9])
+        self.assertIsNone(result.exact)
+        self.assertIsNone(result.shorter)
+        self.assertEqual(result.longer, [1, 2, 6, 7])
+        self.assertEqual(result.common_prefix, 2)
+
+        # The only longer entry is at the end of a long chain.
+        result = trie.search(model, [1, 2, 100, 9])
+        self.assertEqual(result.longer, [1, 2, *long_tail])
+        self.assertEqual(result.common_prefix, 3)
 
 
 class TestMakeSampler(unittest.TestCase):
