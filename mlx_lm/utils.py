@@ -1658,6 +1658,7 @@ def save_config(
         "qwen3_5_moe",
         "lfm2_vl",
         "lfm2-vl",
+        "lfm3_vl",
         "muse_spark",
         "inkling2",
         "inkling2_loop",
