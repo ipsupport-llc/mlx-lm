@@ -892,6 +892,15 @@ class Qwen35ImageInputs:
         return expanded, embeddings, cache_key
 
 
+class Lfm3VlImageInputs(Qwen35ImageInputs):
+    """LFM3-VL: Qwen3.5's image processing and expansion, without mRoPE."""
+
+    def build(self, prompt, images):
+        out = super().build(prompt, images)
+        self.media_positions = None
+        return out
+
+
 class Lfm2VlImageInputs:
     """LFM2-VL image preprocessing (as HF Lfm2VlImageProcessor): a large
     image is cut into tile_size tiles on the grid closest to its aspect ratio,
@@ -1206,7 +1215,7 @@ def vision_spans(cache_key: List[int]) -> List[Tuple[int, int]]:
 
 
 def load_image_inputs(model, model_path) -> Optional[ImageInputs]:
-    """ImageInputs for a vision-capable Gemma 4, Qwen3.5, Qwen4, LFM2-VL or Muse Spark model, else None."""
+    """ImageInputs for a vision-capable Gemma 4, Qwen3.5, Qwen4, LFM2-VL, LFM3-VL or Muse Spark model, else None."""
     if getattr(model, "model_type", None) in ("qwen4_moe", "qwen4_exp"):
         if "vision_tower" not in model.model:
             return None
@@ -1224,6 +1233,15 @@ def load_image_inputs(model, model_path) -> Optional[ImageInputs]:
         cfg_path = Path(_download(str(model_path))) / "preprocessor_config.json"
         cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
         return Qwen35ImageInputs(model, cfg)
+    if getattr(model, "model_type", None) == "lfm3_vl":
+        if getattr(model, "vision_tower", None) is None:
+            return None
+        from .utils import _download
+
+        # Same patching and prompt expansion as Qwen3.5; LFM3 text positions are 1D.
+        cfg_path = Path(_download(str(model_path))) / "processor_config.json"
+        cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+        return Lfm3VlImageInputs(model, cfg)
     if getattr(model, "model_type", None) in ("lfm2_vl", "lfm2-vl"):
         if getattr(model, "vision_tower", None) is None:
             return None
