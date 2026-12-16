@@ -10,7 +10,7 @@ sys.path.append(str(package_dir))
 
 from _version import __version__
 
-MIN_MLX_VERSION = "0.32.2"
+MIN_MLX_VERSION = "0.32.5"
 
 setup(
     name="mlx-lm",

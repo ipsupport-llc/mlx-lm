@@ -1,13 +1,14 @@
 # Copyright © 2023 Apple Inc.
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .activations import swiglu
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from .rope_utils import initialize_rope
 
 
 @dataclass
@@ -25,6 +26,8 @@ class ModelArgs(BaseModelArgs):
     attention_bias: bool = False
     layer_norm_bias: bool = False
     use_qk_norm: bool = False
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
+    max_position_embeddings: int = 8192
 
 
 class LayerNorm2D(nn.Module):
@@ -64,7 +67,13 @@ class Attention(nn.Module):
                 self.n_kv_heads, head_dim, eps=args.layer_norm_eps
             )
 
-        self.rope = nn.RoPE(head_dim, traditional=True, base=args.rope_theta)
+        self.rope = initialize_rope(
+            head_dim,
+            args.rope_theta,
+            True,
+            args.rope_scaling,
+            args.max_position_embeddings,
+        )
 
     def __call__(
         self,

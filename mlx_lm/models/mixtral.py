@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from .rope_utils import initialize_rope
 from .switch_layers import SwitchGLU
 
 
@@ -24,8 +25,9 @@ class ModelArgs(BaseModelArgs):
     rms_norm_eps: float = 1e-5
     rope_theta: float = 1e6
     rope_traditional: bool = False
-    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
     tie_word_embeddings: bool = False
+    max_position_embeddings: int = 131072
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
 
     def __post_init__(self):
         if self.num_key_value_heads is None:
@@ -56,10 +58,12 @@ class MixtralAttention(nn.Module):
             self.num_heads * self.head_dim, self.hidden_size, bias=False
         )
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             self.head_dim,
-            traditional=args.rope_traditional,
-            base=args.rope_theta,
+            args.rope_theta,
+            args.rope_traditional,
+            args.rope_scaling,
+            args.max_position_embeddings,
         )
 
     def __call__(

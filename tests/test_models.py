@@ -827,7 +827,9 @@ class TestModels(unittest.TestCase):
         next_tok = mx.argmax(single)
         single_next = model(next_tok.reshape(1, 1), cache=cache)[0, -1]
 
-        batch_cache = [BatchKVCache(left_padding=[pad, 0]) for _ in model.layers]
+        batch_cache = [
+            BatchKVCache(left_padding=[pad, 0]) for _ in make_prompt_cache(model)
+        ]
         batch = mx.array([[0] * pad + short, long])
         batched = model(batch, cache=batch_cache)[0, -1]
         next_toks = mx.array([[next_tok.item()], [0]])
@@ -2229,6 +2231,70 @@ class TestModels(unittest.TestCase):
                 mx.array_equal(model(inputs), expected(inputs)), config["model_type"]
             )
 
+    def test_rope_scaling_reaches_rope_layer(self):
+        # Regression test: these model types built nn.RoPE directly, so
+        # rope_scaling in the config had no effect.
+        llama3 = {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 16,
+        }
+        linear = {"rope_type": "linear", "factor": 4.0}
+        common = {
+            "vocab_size": 100,
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+        }
+        # model_type -> (extra config, rotary dims, traditional)
+        cases = {
+            "stablelm": (
+                {
+                    "rope_theta": 10000,
+                    "use_qkv_bias": False,
+                    "partial_rotary_factor": 0.25,
+                    "layer_norm_eps": 1e-5,
+                },
+                4,
+                False,
+            ),
+            "phi": ({"partial_rotary_factor": 0.5}, 8, False),
+            "mixtral": ({"num_local_experts": 4, "num_experts_per_tok": 2}, 16, False),
+            "starcoder2": ({}, 16, False),
+            "gemma": ({"head_dim": 16, "rms_norm_eps": 1e-5}, 16, False),
+            "cohere": ({}, 16, True),
+        }
+
+        def rope_of(module, config):
+            args = module.ModelArgs.from_dict(config)
+            return module.Model(args).layers[0].self_attn.rope
+
+        for model_type, (extra, dims, traditional) in cases.items():
+            with self.subTest(model_type=model_type):
+                module = importlib.import_module(f"mlx_lm.models.{model_type}")
+                config = {"model_type": model_type, **common, **extra}
+
+                rope = rope_of(module, {**config, "rope_scaling": llama3})
+                self.assertIsInstance(rope, rope_utils.Llama3RoPE)
+                self.assertEqual(rope.dims, dims)
+                self.assertEqual(rope.traditional, traditional)
+
+                rope = rope_of(module, {**config, "rope_scaling": linear})
+                self.assertIsInstance(rope, nn.RoPE)
+                self.assertEqual(rope.scale, 0.25)
+                self.assertEqual(rope.dims, dims)
+
+                # Without rope_scaling the rotary is unchanged.
+                rope = rope_of(module, config)
+                self.assertIsInstance(rope, nn.RoPE)
+                self.assertEqual(rope.scale, 1.0)
+                self.assertEqual(rope.dims, dims)
+                self.assertEqual(rope.traditional, traditional)
+
     def test_qwen3_5_family_convert_then_load_norm_not_shift_twice(self):
         text_config = {
             "hidden_size": 8,
@@ -3508,6 +3574,22 @@ class TestModels(unittest.TestCase):
         )
         model = phixtral.Model(args)
         self.model_test_runner(model, args.model_type, args.num_vocab, args.num_layers)
+        self.left_padding_test_runner(model)
+
+    def test_afm7_left_padding(self):
+        from mlx_lm.models import afm7
+
+        args = afm7.ModelArgs(
+            model_type="afm7",
+            vocab_size=1000,
+            hidden_dim=256,
+            num_layers=16,
+            num_kv_reuse_layers=8,
+            num_heads=8,
+            num_kv_heads=4,
+        )
+        model = afm7.Model(args)
+        # The KV-reuse layers need the owner layer's offset in a padded batch.
         self.left_padding_test_runner(model)
 
     def test_mamba(self):

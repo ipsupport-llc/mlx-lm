@@ -2,12 +2,14 @@
 
 import math
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .activations import swiglu
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from .rope_utils import initialize_rope
 
 
 @dataclass
@@ -25,6 +27,8 @@ class ModelArgs(BaseModelArgs):
     layer_norm_eps: float
     use_parallel_residual: bool = False
     qk_layernorm: bool = False
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
+    max_position_embeddings: int = 4096
 
 
 class LayerNormPerHead(nn.Module):
@@ -75,10 +79,12 @@ class Attention(nn.Module):
             self.num_heads * self.head_dim, self.hidden_size, bias=False
         )
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             int(self.partial_rotary_factor * self.head_dim),
-            traditional=False,
-            base=self.rope_theta,
+            self.rope_theta,
+            False,
+            config.rope_scaling,
+            config.max_position_embeddings,
         )
 
         self.qk_layernorm = config.qk_layernorm
