@@ -1121,6 +1121,73 @@ class MuseSparkImageInputs:
         return expanded, embeddings, cache_key
 
 
+class MuseGlimmerImageInputs:
+    """Muse Glimmer images (processors.muse_glimmer): each <|patch|> the chat
+    template puts for an image becomes <|image_start|>, one <|patch|> per
+    image token and <|image_end|>; the vision rows go at the patch tokens
+    (embed_with_images)."""
+
+    # Lower than the checkpoint limit (4096 tokens) to keep prefill short,
+    # as for Qwen3.5 and Qwen4.
+    MAX_IMAGE_TOKENS = 1024
+
+    def __init__(self, model, processor_config: dict, token_ids: dict):
+        from .processors.muse_glimmer import IMAGE_END, IMAGE_START, Processor
+
+        base = Processor.from_config(processor_config)
+        self.processor = Processor(
+            patch_size=base.patch_size,
+            merge_size=base.merge_size,
+            temporal_patch_size=base.temporal_patch_size,
+            max_image_tokens=min(base.max_image_tokens, self.MAX_IMAGE_TOKENS),
+            image_mean=base.image_mean,
+            image_std=base.image_std,
+        )
+        self.model = model
+        self.patch_id = model.args.image_token_id
+        self.start_id = token_ids[IMAGE_START]
+        self.end_id = token_ids[IMAGE_END]
+
+    def build(
+        self, prompt: List[int], images: List[bytes]
+    ) -> Tuple[List[int], mx.array, List[int]]:
+        n_placeholders = sum(1 for t in prompt if t == self.patch_id)
+        if n_placeholders != len(images):
+            raise ValueError(
+                f"Chat template produced {n_placeholders} image placeholder(s) "
+                f"for {len(images)} image(s)."
+            )
+        pixel_values, grids, counts = [], [], []
+        merge = self.processor.merge_size**2
+        for blob in images:
+            pixels, grid = self.processor.preprocess_image(
+                np.asarray(_decode(blob).convert("RGB"))
+            )
+            pixel_values.append(pixels)
+            grids.append(grid)
+            counts.append(int(grid.prod()) // merge)
+        keys = [
+            _IMAGE_KEY_BASE + int.from_bytes(hashlib.sha256(b).digest()[:5], "big")
+            for b in images
+        ]
+        expanded, cache_key, img = [], [], 0
+        for tok in prompt:
+            if tok != self.patch_id:
+                expanded.append(tok)
+                cache_key.append(tok)
+                continue
+            expanded += [self.start_id] + [self.patch_id] * counts[img] + [self.end_id]
+            cache_key += [self.start_id] + [keys[img]] * counts[img] + [self.end_id]
+            img += 1
+        embeddings = self.model.embed_with_images(
+            mx.array(expanded)[None],
+            mx.array(np.concatenate(pixel_values)),
+            np.stack(grids),
+        )[0]
+        mx.eval(embeddings)
+        return expanded, embeddings, cache_key
+
+
 class Qwen4ImageInputs:
     """Qwen4 MoE images (models.qwen4_exp.processor): each <|image_pad|> of
     the prompt becomes one per image token; the vision rows and the image's
@@ -1215,7 +1282,8 @@ def vision_spans(cache_key: List[int]) -> List[Tuple[int, int]]:
 
 
 def load_image_inputs(model, model_path) -> Optional[ImageInputs]:
-    """ImageInputs for a vision-capable Gemma 4, Qwen3.5, Qwen4, LFM2-VL, LFM3-VL or Muse Spark model, else None."""
+    """ImageInputs for a vision-capable Gemma 4, Qwen3.5, Qwen4, LFM2-VL, LFM3-VL,
+    Muse Spark or Muse Glimmer model, else None."""
     if getattr(model, "model_type", None) in ("qwen4_moe", "qwen4_exp"):
         if "vision_tower" not in model.model:
             return None
@@ -1280,6 +1348,19 @@ def load_image_inputs(model, model_path) -> Optional[ImageInputs]:
         if "<|image_start|>" not in ids or "<|image_end|>" not in ids:
             return None
         return MuseSparkImageInputs(model, load_config(path), ids)
+    # A nested text_config names the text model muse_glimmer_text.
+    if getattr(model, "model_type", None) in ("muse_glimmer", "muse_glimmer_text"):
+        if getattr(model, "vision_tower", None) is None:
+            return None
+        from .utils import _download
+
+        path = Path(_download(str(model_path)))
+        ids = _special_token_ids(path)
+        if "<|image_start|>" not in ids or "<|image_end|>" not in ids:
+            return None
+        cfg_path = path / "processor_config.json"
+        cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+        return MuseGlimmerImageInputs(model, cfg, ids)
     if getattr(model, "model_type", None) not in ("gemma4", "gemma4_unified"):
         return None
     # Images, audio or both.

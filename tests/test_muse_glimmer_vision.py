@@ -163,5 +163,95 @@ class TestMuseGlimmerVision(unittest.TestCase):
         VisionModel(c)
 
 
+class TestMuseGlimmerImages(unittest.TestCase):
+
+    def test_resize_keeps_aspect_under_the_cap(self):
+        from mlx_lm.processors.muse_glimmer import smart_resize
+
+        # Small enough: rounded to whole merged patches (28 px).
+        self.assertEqual(smart_resize(280, 420, 28, 4096), (280, 420))
+        self.assertEqual(smart_resize(300, 410, 28, 4096), (308, 420))
+        # Too big: scaled down to at most max_tokens merged patches.
+        h, w = smart_resize(3000, 4000, 28, 1024)
+        self.assertLessEqual((h // 28) * (w // 28), 1024)
+        self.assertAlmostEqual(w / h, 4 / 3, delta=0.05)
+        # Never below one patch.
+        self.assertEqual(smart_resize(5, 5000, 28, 1024), (28, 28 * 179))
+
+    def test_patch_layout(self):
+        from mlx_lm.processors.muse_glimmer import Processor
+
+        proc = Processor()
+        rng = np.random.default_rng(0)
+        image = rng.integers(0, 256, (56, 84, 3), dtype=np.uint8)
+        patches, grid = proc.preprocess_image(image)
+        self.assertEqual(grid.tolist(), [1, 4, 6])
+        self.assertEqual(patches.shape, (24, 2 * 3 * 14 * 14))
+        x = (image.astype(np.float32) / 255 - 0.5) / 0.5
+        # Patch (row 1, column 2): both temporal frames are the same
+        # channel-first 14x14 crop.
+        crop = x[14:28, 28:42].transpose(2, 0, 1).reshape(-1)
+        row = patches[1 * 6 + 2]
+        np.testing.assert_allclose(row[: crop.size], crop, atol=1e-6)
+        np.testing.assert_allclose(row[crop.size :], crop, atol=1e-6)
+
+    def test_build_expands_and_fuses(self):
+        import io
+
+        from PIL import Image
+
+        from mlx_lm.multimodal import _IMAGE_KEY_BASE, MuseGlimmerImageInputs
+
+        model = tiny_model()
+        start, end = 990, 991
+        inputs = MuseGlimmerImageInputs(
+            model,
+            {"image_processor": {"max_image_tokens": 4096}},
+            {"<|image_start|>": start, "<|image_end|>": end},
+        )
+        blobs = []
+        for size in ((56, 84), (28, 56)):
+            buf = io.BytesIO()
+            pixels = np.random.default_rng(1).integers(0, 256, (*size, 3))
+            Image.fromarray(pixels.astype(np.uint8)).save(buf, "PNG")
+            blobs.append(buf.getvalue())
+        prompt = [5, IMAGE, 7, IMAGE, 8]
+        expanded, embeds, key = inputs.build(prompt, blobs)
+        # 4x6 patches -> 6 tokens, 2x4 -> 2.
+        self.assertEqual(
+            expanded,
+            [5, start] + [IMAGE] * 6 + [end, 7, start] + [IMAGE] * 2 + [end, 8],
+        )
+        self.assertEqual(embeds.shape, (len(expanded), TEXT["hidden_size"]))
+        self.assertEqual(len(key), len(expanded))
+        self.assertEqual(len({t for t in key if t >= _IMAGE_KEY_BASE}), 2)
+        text = model.model.embed(mx.array(expanded))
+        np.testing.assert_allclose(np.array(embeds[0]), np.array(text[0]), atol=1e-6)
+        with self.assertRaises(ValueError):
+            inputs.build([5, IMAGE, 8], blobs)
+
+    def test_load_picks_glimmer_by_either_model_type(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from mlx_lm.multimodal import MuseGlimmerImageInputs, load_image_inputs
+
+        model = tiny_model()
+        with tempfile.TemporaryDirectory() as d:
+            added = [
+                {"content": "<|image_start|>", "id": 990},
+                {"content": "<|image_end|>", "id": 991},
+            ]
+            (Path(d) / "tokenizer.json").write_text(json.dumps({"added_tokens": added}))
+            for name in ("muse_glimmer", "muse_glimmer_text"):
+                model.model_type = name
+                inputs = load_image_inputs(model, d)
+                self.assertIsInstance(inputs, MuseGlimmerImageInputs)
+                self.assertEqual(inputs.processor.max_image_tokens, 1024)
+            model.vision_tower = None
+            self.assertIsNone(load_image_inputs(model, d))
+
+
 if __name__ == "__main__":
     unittest.main()
