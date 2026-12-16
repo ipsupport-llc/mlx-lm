@@ -59,25 +59,24 @@ def greedy_plain(model, prompt, n):
 
 class Oracle:
     """Proposes the true next tokens of `sequence`, wrong where `wrong`
-    says: drives accepted, partly accepted and rejected blocks."""
+    says: drives accepted, partly accepted and rejected blocks. `prompt`:
+    the tokens before `sequence` (cached and new); `context`: how many of
+    them the drafter sees (its positions count from the first of those)."""
 
-    def __init__(self, draft, sequence, prompt_len, wrong):
-        self.draft, self.sequence, self.n0, self.wrong = (
-            draft,
-            sequence,
-            prompt_len,
-            wrong,
-        )
+    def __init__(self, draft, sequence, prompt, wrong, context=None):
+        self.sequence, self.wrong = sequence, wrong
+        self.base = prompt - (prompt if context is None else context)
+        self.prompt = prompt
         self.real = draft.propose
 
     def __call__(self, block, context, cache):
         real = self.real(block, context, cache)
-        # The anchor is at the draft cache's offset (context just added).
-        start = cache[0].offset - self.n0 + 1
+        # After propose the drafter's offset is the anchor's position.
+        start = cache[0].offset + self.base - self.prompt + 1
         out = []
         for i in range(block.shape[1] - 1):
             p = start + i
-            t = self.sequence[p] if p < len(self.sequence) else 0
+            t = self.sequence[p] if 0 <= p < len(self.sequence) else 0
             out.append((t + 1) % VOCAB if self.wrong(p) else t)
         return mx.array([out], mx.uint32) + 0 * real
 
@@ -103,7 +102,13 @@ class TestDFlash(unittest.TestCase):
                     ("some wrong", lambda p: p % 4 == 2),
                     ("wrong", lambda p: True),
                 ):
-                    draft.propose = Oracle(draft, ref, len(prompt), wrong)
+                    draft.propose = Oracle(
+                        draft,
+                        ref,
+                        len(prompt),
+                        wrong,
+                        min(len(prompt), (window or 99) - 1),
+                    )
                     steps = list(
                         dflash_generate_step(
                             prompt, model, draft, max_tokens=24, adaptive=False
@@ -147,6 +152,33 @@ class TestDFlash(unittest.TestCase):
             model(mx.concatenate([prompt, mx.array(out)])[None], cache=fresh)
             for a, b in zip(cache_state(cache), cache_state(fresh)):
                 self.assertTrue(close(a, b), f"stopped after {n}")
+
+    def test_second_turn_on_a_reused_cache(self):
+        # The second turn's drafter context has only the new tokens.
+        model = make_model()
+        first = mx.array([3, 7, 11, 2, 9])
+        draft = make_draft()
+        cache = model.make_cache()
+        out = [
+            t
+            for t, _, _ in dflash_generate_step(
+                first, model, draft, max_tokens=8, prompt_cache=cache
+            )
+        ]
+        second = mx.array([5, 1, 6])
+        # The cache holds first + out (the last token fed): continue from it.
+        cached = len(first) + len(out)
+        ref = greedy_plain(model, mx.concatenate([first, mx.array(out), second]), 16)
+        draft.propose = Oracle(
+            draft, ref, cached + len(second), lambda p: p % 4 == 3, len(second)
+        )
+        got = [
+            t
+            for t, _, _ in dflash_generate_step(
+                second, model, draft, max_tokens=16, prompt_cache=cache, adaptive=False
+            )
+        ]
+        self.assertEqual(got, ref)
 
     def test_attention_only_target_trims(self):
         mx.random.seed(0)

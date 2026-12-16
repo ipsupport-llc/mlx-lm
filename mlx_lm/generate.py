@@ -24,7 +24,6 @@ from .models.cache import (
     QuantizedRotatingKVCache,
     RotatingKVCache,
     TokenBuffer,
-    can_trim_prompt_cache,
     fit_group_size,
     load_prompt_cache,
     make_prompt_cache,
@@ -1575,20 +1574,28 @@ class _LayerTap:
 
 def _tap_layers(layers, ids):
     """Record the outputs of `layers[ids]`; returns (outputs, undo)."""
+    if len(set(ids)) != len(ids) or not all(0 <= i < len(layers) for i in ids):
+        raise ValueError(f"DFlash target layers {list(ids)} don't fit the model")
+    if any(isinstance(layers[i], _LayerTap) for i in ids):
+        raise ValueError("The model's layers are tapped already")
     taps = [None] * len(ids)
     swapped = []
-    for slot, i in enumerate(ids):
-        layer = layers[i]
-        cls = layer.__class__
-        layer.__class__ = type(f"Tapped{cls.__name__}", (_LayerTap, cls), {})
-        object.__setattr__(layer, "_dflash_taps", taps)
-        object.__setattr__(layer, "_dflash_slot", slot)
-        swapped.append((layer, cls))
 
     def undo():
-        for layer, cls in swapped:
+        for layer, cls in reversed(swapped):
             layer.__class__ = cls
 
+    try:
+        for slot, i in enumerate(ids):
+            layer = layers[i]
+            cls = layer.__class__
+            layer.__class__ = type(f"Tapped{cls.__name__}", (_LayerTap, cls), {})
+            object.__setattr__(layer, "_dflash_taps", taps)
+            object.__setattr__(layer, "_dflash_slot", slot)
+            swapped.append((layer, cls))
+    except Exception:
+        undo()
+        raise
     return taps, undo
 
 
@@ -1648,7 +1655,8 @@ def dflash_generate_step(
     exact_rollback = hasattr(lm, "rollback_speculative_cache") and hasattr(
         lm, "backbone"
     )
-    if not exact_rollback and not can_trim_prompt_cache(cache):
+    if not exact_rollback and not stays_trimmable(cache):
+        # A sliding window stops being trimmable once full.
         raise ValueError("The model's cache can't be rolled back for DFlash.")
     draft_model.bind(model)
     draft_cache = draft_model.make_cache()
@@ -1693,8 +1701,9 @@ def dflash_generate_step(
                 prompt_progress_callback(done, total)
                 mx.clear_cache()
             context = mx.concatenate(chunks, axis=1)
-            for c in draft_cache:
-                c.offset = position + total - context.shape[1]
+            # Draft positions count from the first context position (RoPE
+            # is relative): a reused prompt cache's prefix isn't in it.
+            draft_base = position + total - context.shape[1]
             tok, logprobs = _sample(logits[:, -1])
             position += total
             mx.eval(tok, logprobs)
@@ -1718,7 +1727,7 @@ def dflash_generate_step(
                         [tok.reshape(1, 1), mx.full((1, k), mask_id, mx.uint32)], axis=1
                     )
                     drafts = draft_model.propose(block, context, draft_cache)
-                    extra = draft_cache[0].offset - position
+                    extra = draft_cache[0].offset - (position - draft_base)
                     if extra > 0:
                         _trim_draft_cache(draft_cache, extra)
                     verify = mx.concatenate([tok.reshape(1, 1), drafts], axis=1)
