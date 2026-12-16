@@ -1062,7 +1062,14 @@ def load_model(
     if share is not None:
         from .expert_offload import offload_experts
 
-        offload_experts(model, str(model_path), float(share))
+        offload_experts(model, str(model_path), share)
+
+    # Part of the decoder layers read from disk for each use.
+    layers_share = (model_config or {}).get("layers_on_disk")
+    if layers_share is not None:
+        from .layer_offload import offload_layers
+
+        offload_layers(model, str(model_path), layers_share)
 
     if not lazy:
         # Towers for images or audio load from the files on first use.
@@ -1171,11 +1178,11 @@ def load(
     """
     model_path = _download(path_or_hf_repo, revision=revision)
 
-    if (
-        adapter_path is not None
-        and (model_config or {}).get("experts_on_disk") is not None
+    if adapter_path is not None and (
+        (model_config or {}).get("experts_on_disk") is not None
+        or (model_config or {}).get("layers_on_disk") is not None
     ):
-        raise ValueError("Experts on disk can't be used with adapters.")
+        raise ValueError("Weights on disk can't be used with adapters.")
     model, config = load_model(
         model_path,
         lazy,
