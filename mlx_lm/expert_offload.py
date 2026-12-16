@@ -389,8 +389,34 @@ class _ExpertStore:
         return out
 
 
-class OffloadedSwitchGLU(switch_layers.SwitchGLU):
-    """A SwitchGLU whose experts are read from disk as they're needed."""
+def _switch_classes():
+    """The SwitchGLU and QuantizedSwitchLinear classes: models.switch_layers
+    and layers.moe (newer model packages) each have their own."""
+    glus, linears = [switch_layers.SwitchGLU], [switch_layers.QuantizedSwitchLinear]
+    try:
+        from .layers import moe
+
+        glus.append(moe.SwitchGLU)
+        linears.append(moe.QuantizedSwitchLinear)
+    except ImportError:
+        pass
+    return tuple(glus), tuple(linears)
+
+
+_OFFLOADED = {}
+
+
+def _offloaded_class(cls):
+    if cls not in _OFFLOADED:
+        _OFFLOADED[cls] = type(
+            f"Offloaded{cls.__name__}", (OffloadedSwitchGLU, cls), {}
+        )
+    return _OFFLOADED[cls]
+
+
+class OffloadedSwitchGLU:
+    """Mixed into a SwitchGLU's class: its experts are read from disk as
+    they're needed."""
 
     def __call__(self, x, indices):
         with self._expert_store.lock:
@@ -506,14 +532,13 @@ def offload_experts(model, model_path, share, read_ahead=True, page_cache=True):
     applies to."""
     index = _tensor_index(model_path)
     auto = str(share).lower() == "auto"
+    glu_classes, linear_classes = _switch_classes()
     found = []
     for name, m in model.named_modules():
-        if not isinstance(m, switch_layers.SwitchGLU) or isinstance(
-            m, OffloadedSwitchGLU
-        ):
+        if not isinstance(m, glu_classes) or isinstance(m, OffloadedSwitchGLU):
             continue
         if not all(
-            isinstance(getattr(m, p), switch_layers.QuantizedSwitchLinear)
+            isinstance(getattr(m, p, None), linear_classes)
             for p in ("gate_proj", "up_proj", "down_proj")
         ):
             continue
@@ -570,7 +595,7 @@ def offload_experts(model, model_path, share, read_ahead=True, page_cache=True):
         store = _ExpertStore(m, slices, experts, reader, slots)
         store._budget = budget
         budget.stores.append(store)
-        m.__class__ = OffloadedSwitchGLU
+        m.__class__ = _offloaded_class(type(m))
         object.__setattr__(m, "_expert_store", store)
         offloaded.append((name, m))
     done = len(offloaded)

@@ -2130,6 +2130,9 @@ def stream_generate(
         )
         use_mtp = (
             not use_head
+            and num_head_drafts != 0
+            # A Qwen-style head has mtp_step too: never this path.
+            and _mtp_language_model(model) is None
             and _model_supports_nemotron_h_mtp(model)
             and prompt.ndim == 1
             and kwargs.get("sampler") in (None, greedy_sampler)
