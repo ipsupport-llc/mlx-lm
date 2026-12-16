@@ -62,9 +62,18 @@ def _sysctl_int(name):
         return None
     value = ctypes.c_int64(0)
     size = ctypes.c_size_t(ctypes.sizeof(value))
-    if lib.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+    if (
+        lib.sysctlbyname(
+            name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0
+        )
+        != 0
+    ):
         return None
-    return value.value if size.value == 8 else ctypes.c_int32(value.value & 0xFFFFFFFF).value
+    return (
+        value.value
+        if size.value == 8
+        else ctypes.c_int32(value.value & 0xFFFFFFFF).value
+    )
 
 
 def _vm_stats():
@@ -73,9 +82,15 @@ def _vm_stats():
         return None
     stats = _VMStats64()
     count = ctypes.c_uint32(ctypes.sizeof(stats) // 4)
-    if lib.host_statistics64(
-        lib.mach_host_self(), _HOST_VM_INFO64, ctypes.byref(stats), ctypes.byref(count)
-    ) != 0:
+    if (
+        lib.host_statistics64(
+            lib.mach_host_self(),
+            _HOST_VM_INFO64,
+            ctypes.byref(stats),
+            ctypes.byref(count),
+        )
+        != 0
+    ):
         return None
     return stats
 

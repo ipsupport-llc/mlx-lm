@@ -87,7 +87,7 @@ class _LayerStream:
         ring = []
         for _ in range(count):
             buf = {}
-            for path, (f, off, n, dt, shape) in layer._layer_files.items():
+            for path, (_f, _off, _n, dt, shape) in layer._layer_files.items():
                 a = mx.zeros(shape, dtype=_DTYPES[dt][1])
                 mx.eval(a)
                 buf[path] = (a, _address(a))
@@ -96,12 +96,16 @@ class _LayerStream:
 
     def _fill(self, layer, buf):
         jobs = []
-        for path, (f, off, n, dt, shape) in layer._layer_files.items():
+        for path, (f, off, n, _dt, _shape) in layer._layer_files.items():
             base = buf[path][1]
             for a in range(0, n, _PART):
                 m = min(_PART, n - a)
                 dst = (ctypes.c_char * m).from_address(base + a)
-                jobs.append(self.parts.submit(self.reader.read_into, f, off + a, memoryview(dst).cast("B")))
+                jobs.append(
+                    self.parts.submit(
+                        self.reader.read_into, f, off + a, memoryview(dst).cast("B")
+                    )
+                )
         for j in jobs:
             j.result()
 
@@ -181,7 +185,9 @@ def _placeholders(layer):
     """Arrays of the parameters' shapes and types that take no memory."""
     out = []
     for path, v in tree_flatten(layer.parameters()):
-        out.append((path, mx.broadcast_to(mx.zeros((1,) * v.ndim, dtype=v.dtype), v.shape)))
+        out.append(
+            (path, mx.broadcast_to(mx.zeros((1,) * v.ndim, dtype=v.dtype), v.shape))
+        )
     return tree_unflatten(out)
 
 
@@ -194,7 +200,12 @@ def _pick(n_layers, n_stream):
     if n_stream <= 0:
         return []
     n_stream = min(n_stream, n_layers)
-    return sorted({min(n_layers - 1, int((k + 0.5) * n_layers / n_stream)) for k in range(n_stream)})
+    return sorted(
+        {
+            min(n_layers - 1, int((k + 0.5) * n_layers / n_stream))
+            for k in range(n_stream)
+        }
+    )
 
 
 def offload_layers(model, model_path, share):
@@ -252,7 +263,11 @@ def offload_layers(model, model_path, share):
         if not files:
             continue
         object.__setattr__(layer, "_layer_files", files)
-        object.__setattr__(layer, "_layer_sig", tuple(sorted((p, tuple(s[4]), s[3]) for p, s in files.items())))
+        object.__setattr__(
+            layer,
+            "_layer_sig",
+            tuple(sorted((p, tuple(s[4]), s[3]) for p, s in files.items())),
+        )
         object.__setattr__(layer, "_layer_stream", stream)
         holder = _placeholders(layer)
         object.__setattr__(layer, "_layer_placeholders", holder)

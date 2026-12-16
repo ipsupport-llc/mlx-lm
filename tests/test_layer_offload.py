@@ -64,6 +64,7 @@ class TestLayerOffload(unittest.TestCase):
                     model, _ = load_model(path, model_config={"layers_on_disk": share})
                     stream = model._layer_stream
                     self.assertEqual(len(stream.order), 3 if share == 0.5 else 6)
+
                     # Streamed layers hold no weights between calls.
                     def resting():
                         for layer in stream.order:

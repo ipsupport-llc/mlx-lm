@@ -85,7 +85,9 @@ class TestExpertOffload(unittest.TestCase):
                     s = m._expert_store
                     self.assertEqual(s.capacity, max(1, round(8 * share)))
                     self.assertLessEqual(len(s.slot_of) + len(s.pending), s.capacity)
-                self.assertLessEqual(budget.used, max(budget.cap, layers[0]._expert_store.nbytes * 2))
+                self.assertLessEqual(
+                    budget.used, max(budget.cap, layers[0]._expert_store.nbytes * 2)
+                )
                 # The first layer reads the second's experts ahead.
                 self.assertIsNotNone(getattr(layers[0], "_read_ahead", None))
                 self.assertGreater(layers[1]._expert_store.stats["read_ahead"], 0)
@@ -139,8 +141,14 @@ class TestBudget(unittest.TestCase):
             finally:
                 memory_status.pressure = old
             self.assertLess(budget.used, used)
-            self.assertLessEqual(budget.used, max(int(used * 0.75), 2 * layers_nbytes(model)))
-            self.assertTrue(mx.allclose(_run(model, prompt, 4), expected, atol=1e-3, rtol=1e-3).item())
+            self.assertLessEqual(
+                budget.used, max(int(used * 0.75), 2 * layers_nbytes(model))
+            )
+            self.assertTrue(
+                mx.allclose(
+                    _run(model, prompt, 4), expected, atol=1e-3, rtol=1e-3
+                ).item()
+            )
 
 
 class TestResize(unittest.TestCase):
@@ -186,7 +194,9 @@ class TestIndependentPasses(unittest.TestCase):
                 mx.eval(outs)
                 return mx.concatenate(outs)
 
-            self.assertTrue(mx.allclose(passes(model), passes(ref), atol=1e-3, rtol=1e-3).item())
+            self.assertTrue(
+                mx.allclose(passes(model), passes(ref), atol=1e-3, rtol=1e-3).item()
+            )
 
 
 class TestMemoryStatus(unittest.TestCase):

@@ -38,8 +38,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten
 import numpy as np
+from mlx.utils import tree_flatten
 
 from .models import switch_layers
 
@@ -258,7 +258,7 @@ class _ExpertStore:
         """New slot arrays of `capacity`, keeping the most recent experts."""
         capacity = max(1, min(capacity, self.experts))
         with self.slot_lock:
-            for e, (slot, f, _) in list(self.pending.items()):
+            for e, (_slot, f, _) in list(self.pending.items()):
                 try:
                     f.result()
                 except Exception:
@@ -267,13 +267,15 @@ class _ExpertStore:
             self._drain()
             keep = list(self.slot_of.items())[-capacity:]
             bufs, addrs = {}, {}
-            for key, (f, off, stride, dt, shape) in self.slices.items():
+            for key, (_f, _off, _stride, dt, shape) in self.slices.items():
                 b = mx.zeros((capacity, *shape), dtype=_DTYPES[dt][1])
                 mx.eval(b)
                 bufs[key], addrs[key] = b, _address(b)
-            for i, (e, old) in enumerate(keep):
-                for key, (f, off, stride, dt, shape) in self.slices.items():
-                    ctypes.memmove(addrs[key] + i * stride, self.addrs[key] + old * stride, stride)
+            for i, (_e, old) in enumerate(keep):
+                for key, (_f, _off, stride, _dt, _shape) in self.slices.items():
+                    ctypes.memmove(
+                        addrs[key] + i * stride, self.addrs[key] + old * stride, stride
+                    )
             self.bufs, self.addrs, self.capacity = bufs, addrs, capacity
             self.slot_of = OrderedDict((e, i) for i, (e, _) in enumerate(keep))
             self.free = list(range(len(keep), capacity))
@@ -288,7 +290,7 @@ class _ExpertStore:
             self.inflight = None
 
     def _write(self, e, slot):
-        for key, (f, off, stride, dt, shape) in self.slices.items():
+        for key, (f, off, stride, _dt, _shape) in self.slices.items():
             dst = (ctypes.c_char * stride).from_address(self.addrs[key] + slot * stride)
             self.reader.read_into(f, off + e * stride, memoryview(dst).cast("B"))
 
@@ -324,7 +326,11 @@ class _ExpertStore:
                 slot = self._take_slot(keep, ahead)
                 if slot is None:
                     break
-                self.pending[e] = (slot, self.reader.pool.submit(self._write, e, slot), ahead)
+                self.pending[e] = (
+                    slot,
+                    self.reader.pool.submit(self._write, e, slot),
+                    ahead,
+                )
                 self.stats["read_ahead" if ahead else "read_on_demand"] += 1
                 self.reads += 1
 
@@ -363,11 +369,19 @@ class _ExpertStore:
                 base = _address(a)
                 for i, e in enumerate(used):
                     if e in have:
-                        ctypes.memmove(base + i * stride, self.addrs[key] + have[e] * stride, stride)
+                        ctypes.memmove(
+                            base + i * stride,
+                            self.addrs[key] + have[e] * stride,
+                            stride,
+                        )
                     else:
                         dst = (ctypes.c_char * stride).from_address(base + i * stride)
                         view = memoryview(dst).cast("B")
-                        jobs.append(self.reader.pool.submit(self.reader.read_into, f, off + e * stride, view))
+                        jobs.append(
+                            self.reader.pool.submit(
+                                self.reader.read_into, f, off + e * stride, view
+                            )
+                        )
                 out[key] = a
         for j in jobs:
             j.result()
@@ -395,7 +409,9 @@ class OffloadedSwitchGLU(switch_layers.SwitchGLU):
         used = sorted(set(idx.reshape(-1).tolist()))
         if guess is not None:
             budget = store._budget
-            budget.min_slots = max(budget.min_slots, min(store.experts, 2 * idx.shape[-1]))
+            budget.min_slots = max(
+                budget.min_slots, min(store.experts, 2 * idx.shape[-1])
+            )
         if len(used) <= store.capacity:
             store.request(used, set(used))
             if guess is not None:

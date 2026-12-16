@@ -540,12 +540,9 @@ class ModelProvider:
         self.image_inputs = None
 
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
-        if (
-            self.is_distributed
-            and (
-                getattr(self.cli_args, "experts_on_disk", None) is not None
-                or getattr(self.cli_args, "layers_on_disk", None) is not None
-            )
+        if self.is_distributed and (
+            getattr(self.cli_args, "experts_on_disk", None) is not None
+            or getattr(self.cli_args, "layers_on_disk", None) is not None
         ):
             raise ValueError("Weights on disk are not supported in distributed mode")
         if self.is_distributed and (
