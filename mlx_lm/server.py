@@ -592,7 +592,12 @@ class ModelProvider:
 
         # Load the draft model for speculative decoding
         draft_model = None
-        if draft_model_path is not None:
+        dflash = _load_dflash(draft_model_path) if draft_model_path else None
+        if dflash is not None:
+            # A block drafter rides on the model, as an MTP head does.
+            object.__setattr__(model, "dflash_drafter", dflash)
+            logging.info(f"DFlash drafter: {draft_model_path}")
+        elif draft_model_path is not None:
             draft_model, draft_tokenizer = load(draft_model_path)
             if draft_tokenizer.vocab_size != tokenizer.vocab_size:
                 logging.warning(
@@ -616,7 +621,10 @@ class ModelProvider:
         # no logits processors -- is kept out of batching; a sampled or
         # penalized request never uses MTP and batches as before.
         # A Qwen3.5 MTP head (mtp_generate_step) serves any sampler.
-        head_mtp = _mtp_language_model(model) is not None
+        head_mtp = (
+            _mtp_language_model(model) is not None
+            or getattr(model, "dflash_drafter", None) is not None
+        )
         supports_mtp = head_mtp or _model_supports_nemotron_h_mtp(model)
 
         # Update the member variables
@@ -3526,6 +3534,21 @@ def _share_or_auto(value):
     if not 0 < share <= 1:
         raise argparse.ArgumentTypeError("SHARE is a number in (0, 1] or 'auto'")
     return share
+
+
+def _load_dflash(path):
+    """A DFlash block drafter at `path` (a folder or a repo), else None."""
+    from .utils import _download, load_config, load_model
+
+    try:
+        local = _download(path)
+        config = load_config(local)
+    except Exception:
+        return None
+    architectures = config.get("architectures") or ()
+    if not {"DFlashDraftModel", "DFlash2DraftModel"} & set(architectures):
+        return None
+    return load_model(local)[0]
 
 
 def make_parser():

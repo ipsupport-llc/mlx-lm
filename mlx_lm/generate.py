@@ -24,6 +24,7 @@ from .models.cache import (
     QuantizedRotatingKVCache,
     RotatingKVCache,
     TokenBuffer,
+    can_trim_prompt_cache,
     fit_group_size,
     load_prompt_cache,
     make_prompt_cache,
@@ -1559,6 +1560,214 @@ def dspark_generate_step(
                 mx.eval([c.state for c in cache])
 
 
+def _is_dflash(draft_model: Optional[nn.Module]) -> bool:
+    return type(draft_model).__module__ == "mlx_lm.models.dflash"
+
+
+class _LayerTap:
+    """Mixed into a target layer's class: keeps the layer's output."""
+
+    def __call__(self, *args, **kwargs):
+        out = super().__call__(*args, **kwargs)
+        self._dflash_taps[self._dflash_slot] = out[0] if isinstance(out, tuple) else out
+        return out
+
+
+def _tap_layers(layers, ids):
+    """Record the outputs of `layers[ids]`; returns (outputs, undo)."""
+    taps = [None] * len(ids)
+    swapped = []
+    for slot, i in enumerate(ids):
+        layer = layers[i]
+        cls = layer.__class__
+        layer.__class__ = type(f"Tapped{cls.__name__}", (_LayerTap, cls), {})
+        object.__setattr__(layer, "_dflash_taps", taps)
+        object.__setattr__(layer, "_dflash_slot", slot)
+        swapped.append((layer, cls))
+
+    def undo():
+        for layer, cls in swapped:
+            layer.__class__ = cls
+
+    return taps, undo
+
+
+def _trim_draft_cache(cache, n):
+    for c in cache:
+        if n <= 0:
+            return
+        if isinstance(c, RotatingKVCache) and c.keys is not None:
+            c.keys = c._temporal_order(c.keys)[..., :-n, :]
+            c.values = c._temporal_order(c.values)[..., :-n, :]
+            c.offset -= n
+            c._idx = c.keys.shape[2]
+        else:
+            c.trim(n)
+
+
+def dflash_generate_step(
+    prompt: mx.array,
+    model: nn.Module,
+    draft_model: nn.Module,
+    *,
+    num_draft_tokens: Optional[int] = None,
+    adaptive: bool = True,
+    max_tokens: int = 256,
+    sampler: Optional[Sampler] = None,
+    prompt_cache: Optional[Any] = None,
+    prefill_step_size: int = 2048,
+    prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
+    stream: mx.Stream | mx.ThreadLocalStream = generation_stream,
+) -> Generator[Tuple[int, mx.array, bool], None, None]:
+    """Speculative decoding with a DFlash / DFlash 2 block drafter.
+
+    The drafter reads the model's hidden states at its target layers and
+    proposes up to ``block_size - 1`` tokens in one pass (``adaptive``: as
+    many as DraftLength expects to be fastest). The model runs once over
+    ``[last token, drafts...]``, samples its own token at every position,
+    accepts the longest prefix of drafts equal to those samples and emits
+    its sample right after it: the output is plain decoding's, with any
+    sampler. Rejected tokens are rolled back exactly (attention caches
+    trim; a model with linear-attention layers recomputes them with its
+    rollback_speculative_cache).
+
+    Single sequence only; no logits processors, KV quantization or input
+    embeddings.
+
+    Yields:
+        Tuple[int, mx.array, bool]: (token, log-probabilities, from_draft).
+    """
+    if prompt.ndim != 1:
+        raise ValueError("dflash_generate_step supports a single sequence only.")
+    sampler = sampler or greedy_sampler
+    lm = getattr(model, "language_model", model)
+    max_drafts = draft_model.block_size - 1
+    if num_draft_tokens is not None:
+        max_drafts = max(0, min(max_drafts, num_draft_tokens))
+    cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
+    exact_rollback = hasattr(lm, "rollback_speculative_cache") and hasattr(
+        lm, "backbone"
+    )
+    if not exact_rollback and not can_trim_prompt_cache(cache):
+        raise ValueError("The model's cache can't be rolled back for DFlash.")
+    draft_model.bind(model)
+    draft_cache = draft_model.make_cache()
+    window = draft_model.context_window
+    mask_id = draft_model.args.mask_token_id
+    if prompt_progress_callback is None:
+        prompt_progress_callback = lambda *_: None
+
+    def forward(tokens, sink):
+        if exact_rollback:
+            return lm.logits_from_backbone(lm.backbone(tokens, cache, ssm_sink=sink))
+        return model(tokens, cache=cache)
+
+    def rollback(sink, keep, block):
+        if exact_rollback:
+            lm.rollback_speculative_cache(cache, sink, keep, block)
+        elif block > keep:
+            trim_prompt_cache(cache, block - keep)
+
+    def _sample(logits):
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        if logprobs.shape[0] == 1 or sampler is greedy_sampler:
+            return sampler(logprobs), logprobs
+        rows = [sampler(logprobs[i : i + 1]) for i in range(logprobs.shape[0])]
+        return mx.concatenate(rows), logprobs
+
+    taps, undo = _tap_layers(lm.layers, draft_model.target_layer_ids)
+    try:
+        total = len(prompt)
+        position = _cache_offset(cache)
+        with mx.stream(stream):
+            done, chunks = 0, []
+            prompt_progress_callback(0, total)
+            while done < total:
+                n = min(prefill_step_size, total - done)
+                logits = forward(prompt[done : done + n][None], None)
+                chunks.append(mx.concatenate(taps, axis=-1))
+                if window is not None:
+                    chunks = [mx.concatenate(chunks, axis=1)[:, -window:]]
+                mx.eval([c.state for c in cache], chunks[-1])
+                done += n
+                prompt_progress_callback(done, total)
+                mx.clear_cache()
+            context = mx.concatenate(chunks, axis=1)
+            for c in draft_cache:
+                c.offset = position + total - context.shape[1]
+            tok, logprobs = _sample(logits[:, -1])
+            position += total
+            mx.eval(tok, logprobs)
+
+        # On exit the cache holds exactly prompt + every token yielded so
+        # far, as plain generate_step leaves it.
+        fixup = ("feed", tok)
+        n_out = 1
+        yield tok.item(), logprobs.squeeze(0), False
+        limit = max_tokens if max_tokens >= 0 else float("inf")
+        lengths = DraftLength(max_drafts) if adaptive else None
+        while n_out < limit:
+            k = lengths.choose() if lengths else max_drafts
+            k = int(min(k, limit - n_out))
+            started = time.perf_counter()
+            fixup = None
+            sink = [] if exact_rollback else None
+            with mx.stream(stream):
+                if k > 0:
+                    block = mx.concatenate(
+                        [tok.reshape(1, 1), mx.full((1, k), mask_id, mx.uint32)], axis=1
+                    )
+                    drafts = draft_model.propose(block, context, draft_cache)
+                    extra = draft_cache[0].offset - position
+                    if extra > 0:
+                        _trim_draft_cache(draft_cache, extra)
+                    verify = mx.concatenate([tok.reshape(1, 1), drafts], axis=1)
+                else:
+                    drafts = mx.array([[]], mx.uint32)
+                    verify = tok.reshape(1, 1)
+                logits = forward(verify, sink)
+                hidden = mx.concatenate(taps, axis=-1)
+                toks, lps = _sample(logits[0])
+                mx.eval(toks, lps, drafts, hidden)
+            toks_l, draft_l = toks.tolist(), drafts[0].tolist()
+            n_acc = 0
+            while n_acc < k and draft_l[n_acc] == toks_l[n_acc]:
+                n_acc += 1
+            if lengths:
+                lengths.update(k, n_acc, time.perf_counter() - started)
+            with mx.stream(stream):
+                rollback(sink, n_acc + 1, k + 1)
+                context = hidden[:, : n_acc + 1]
+            last_sink = sink
+            position += n_acc + 1
+            tok = toks[n_acc]
+            for i in range(n_acc):
+                fixup = ("keep", last_sink, i + 2, n_acc + 1)
+                yield draft_l[i], lps[i], True
+                n_out += 1
+                if n_out >= limit:
+                    return
+            fixup = ("feed", tok)
+            yield toks_l[n_acc], lps[n_acc], False
+            n_out += 1
+    finally:
+        try:
+            if "fixup" in locals() and fixup is not None:
+                with mx.stream(stream):
+                    if fixup[0] == "keep":
+                        if exact_rollback:
+                            lm.rollback_speculative_cache(
+                                cache, fixup[1], fixup[2], fixup[3] + 0
+                            )
+                        else:
+                            trim_prompt_cache(cache, fixup[3] - fixup[2])
+                    else:
+                        model(fixup[1].reshape(1, 1), cache=cache)
+                    mx.eval([c.state for c in cache])
+        finally:
+            undo()
+
+
 def _is_gemma4_assistant(draft_model: Optional[nn.Module]) -> bool:
     return getattr(draft_model, "model_type", None) == "gemma4_assistant"
 
@@ -1881,8 +2090,19 @@ def stream_generate(
         # A Qwen3.5 MTP head: any sampler (the drafts are checked against
         # the backbone's own samples).
         # An Inkling 2 DSpark draft: any sampler, as the MTP head.
+        dflash = getattr(model, "dflash_drafter", None)
+        use_dflash = (
+            dflash is not None
+            and num_head_drafts != 0
+            and prompt.ndim == 1
+            and not kwargs.get("logits_processors")
+            and kwargs.get("max_kv_size") is None
+            and kwargs.get("input_embeddings") is None
+            and kwargs.get("kv_bits") is None
+        )
         use_dspark = (
-            _has_dspark(model)
+            not use_dflash
+            and _has_dspark(model)
             and num_head_drafts != 0
             and prompt.ndim == 1
             and not kwargs.get("logits_processors")
@@ -1908,7 +2128,21 @@ def stream_generate(
             and kwargs.get("max_kv_size") is None
             and kwargs.get("input_embeddings") is None
         )
-        if use_dspark:
+        if use_dflash:
+            # The draft count is an on/off switch here: the block length
+            # is chosen per iteration up to the drafter's block size.
+            token_generator = dflash_generate_step(
+                prompt,
+                model,
+                dflash,
+                max_tokens=kwargs["max_tokens"],
+                sampler=kwargs.get("sampler"),
+                prompt_cache=kwargs.get("prompt_cache"),
+                prefill_step_size=kwargs.get("prefill_step_size", 2048),
+                prompt_progress_callback=kwargs.get("prompt_progress_callback"),
+                stream=stream,
+            )
+        elif use_dspark:
             token_generator = dspark_generate_step(
                 prompt,
                 model,
@@ -1958,6 +2192,35 @@ def stream_generate(
         else:
             token_generator = generate_step(prompt, model, stream, **kwargs)
             # from_draft always false for non-speculative generation
+            token_generator = (
+                (token, logprobs, False) for token, logprobs in token_generator
+            )
+    elif _is_dflash(draft_model):
+        # A DFlash block drafter. Anything its step doesn't support falls
+        # back to plain decoding without the drafter: same output.
+        use_dflash = (
+            prompt.ndim == 1
+            and not kwargs.get("logits_processors")
+            and kwargs.get("max_kv_size") is None
+            and kwargs.get("input_embeddings") is None
+            and kwargs.get("kv_bits") is None
+        )
+        if use_dflash:
+            token_generator = dflash_generate_step(
+                prompt,
+                model,
+                draft_model,
+                num_draft_tokens=kwargs.get("num_draft_tokens"),
+                max_tokens=kwargs["max_tokens"],
+                sampler=kwargs.get("sampler"),
+                prompt_cache=kwargs.get("prompt_cache"),
+                prefill_step_size=kwargs.get("prefill_step_size", 2048),
+                prompt_progress_callback=kwargs.get("prompt_progress_callback"),
+                stream=stream,
+            )
+        else:
+            kwargs.pop("num_draft_tokens", None)
+            token_generator = generate_step(prompt, model, stream, **kwargs)
             token_generator = (
                 (token, logprobs, False) for token, logprobs in token_generator
             )

@@ -374,6 +374,9 @@ def model_package(config: dict) -> str:
     architectures = config.get("architectures") or ()
     if isinstance(architectures, str):
         architectures = (architectures,)
+    if {"DFlashDraftModel", "DFlash2DraftModel"} & set(architectures):
+        # Block drafters declare the target family's model type.
+        architectures, model_type = (), "dflash"
     for architecture in architectures:
         remapped = MODEL_ARCHITECTURE_REMAPPING.get((model_type, architecture))
         if remapped is not None:
@@ -395,6 +398,9 @@ def _get_classes(config: dict):
     architectures = config.get("architectures") or ()
     if isinstance(architectures, str):
         architectures = (architectures,)
+    if {"DFlashDraftModel", "DFlash2DraftModel"} & set(architectures):
+        # Block drafters declare the target family's model type.
+        architectures, model_type = (), "dflash"
     for architecture in architectures:
         remapped = MODEL_ARCHITECTURE_REMAPPING.get((model_type, architecture))
         if remapped is not None:
