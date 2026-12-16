@@ -1,0 +1,136 @@
+# Copyright © 2026 IPSupport LLC
+
+"""How much memory the system can give now, and how hard it is pressed.
+
+On macOS from the kernel's own counters (``host_statistics64``, the
+``kern.memorystatus_vm_pressure_level`` sysctl). Elsewhere: nothing known
+(None), and callers keep their fixed sizes.
+"""
+
+import ctypes
+import ctypes.util
+import sys
+
+NORMAL, WARN, CRITICAL = 1, 2, 4
+
+_HOST_VM_INFO64 = 4
+
+
+class _VMStats64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+_libc = None
+
+
+def _lib():
+    global _libc
+    if _libc is None and sys.platform == "darwin":
+        _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        _libc.mach_host_self.restype = ctypes.c_uint32
+    return _libc
+
+
+def _sysctl_int(name):
+    lib = _lib()
+    if lib is None:
+        return None
+    value = ctypes.c_int64(0)
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if (
+        lib.sysctlbyname(
+            name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0
+        )
+        != 0
+    ):
+        return None
+    return (
+        value.value
+        if size.value == 8
+        else ctypes.c_int32(value.value & 0xFFFFFFFF).value
+    )
+
+
+def _vm_stats():
+    lib = _lib()
+    if lib is None:
+        return None
+    stats = _VMStats64()
+    count = ctypes.c_uint32(ctypes.sizeof(stats) // 4)
+    if (
+        lib.host_statistics64(
+            lib.mach_host_self(),
+            _HOST_VM_INFO64,
+            ctypes.byref(stats),
+            ctypes.byref(count),
+        )
+        != 0
+    ):
+        return None
+    return stats
+
+
+def available_bytes():
+    """Bytes the system can give without taking any from other apps: free
+    pages, file cache and purgeable memory, and never more than its own
+    estimate (``kern.memorystatus_level``, the percentage
+    ``memory_pressure`` prints, which also counts other apps' memory it
+    could compress). None if not known."""
+    stats, page = _vm_stats(), _sysctl_int("hw.pagesize")
+    if stats is None or not page:
+        return None
+    pages = (
+        stats.free_count
+        + stats.speculative_count
+        + stats.purgeable_count
+        + stats.external_page_count
+    )
+    free = pages * page
+    level, total = _sysctl_int("kern.memorystatus_level"), total_bytes()
+    if level is not None and 0 <= level <= 100 and total:
+        free = min(free, total * level // 100)
+    return free
+
+
+def spare_bytes():
+    """What a model may still take: the available memory less a twentieth
+    of all memory. None if not known."""
+    free, total = available_bytes(), total_bytes()
+    if free is None or not total:
+        return None
+    return max(0, free - total // 20)
+
+
+def total_bytes():
+    return _sysctl_int("hw.memsize")
+
+
+def pressure():
+    """NORMAL, WARN or CRITICAL, or None if not known."""
+    level = _sysctl_int("kern.memorystatus_vm_pressure_level")
+    return level if level in (NORMAL, WARN, CRITICAL) else None

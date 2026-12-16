@@ -70,7 +70,7 @@ class TestExpertOffload(unittest.TestCase):
                 model, _ = load_model(path, model_config={"experts_on_disk": share})
                 layers = [
                     m
-                    for _, m in model.named_modules()
+                    for _, m in sorted(model.named_modules(), key=lambda r: r[0])
                     if isinstance(m, OffloadedSwitchGLU)
                 ]
                 self.assertEqual(len(layers), 2)
@@ -80,10 +80,138 @@ class TestExpertOffload(unittest.TestCase):
                     f"share {share}",
                 )
                 # Never more experts kept than the share allows.
+                budget = model._expert_budget
                 for m in layers:
-                    self.assertLessEqual(
-                        len(m._expert_store.cache), max(1, round(8 * share))
-                    )
+                    s = m._expert_store
+                    self.assertEqual(s.capacity, max(1, round(8 * share)))
+                    self.assertLessEqual(len(s.slot_of) + len(s.pending), s.capacity)
+                self.assertLessEqual(
+                    budget.used, max(budget.cap, layers[0]._expert_store.nbytes * 2)
+                )
+                # The first layer reads the second's experts ahead.
+                self.assertIsNotNone(getattr(layers[0], "_read_ahead", None))
+                self.assertGreater(layers[1]._expert_store.stats["read_ahead"], 0)
+
+
+def layers_nbytes(model):
+    return sum(s.nbytes for s in model._expert_budget.stores)
+
+
+class TestBudget(unittest.TestCase):
+    def test_auto_and_pressure(self):
+        from mlx_lm import expert_offload, memory_status
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            _tiny_moe(path)
+            prompt = mx.array([[1, 5, 9, 13, 2, 7, 3, 11, 4, 6]])
+            ref, _ = load_model(path)
+            expected = _run(ref, prompt, 4)
+            # Plenty free: the model loads as it is.
+            model, _ = load_model(path, model_config={"experts_on_disk": "auto"})
+            self.assertFalse(hasattr(model, "_expert_budget"))
+            # Little free: half of the experts fit.
+            budget_cls = expert_offload._Budget
+            old_free, old_floor = memory_status.spare_bytes, budget_cls.FLOOR
+            budget_cls.FLOOR = 0
+            memory_status.spare_bytes = lambda: budget_cls.RESERVE + 73728
+            # MLX's buffer cache counts as free: empty it first.
+            mx.clear_cache()
+            try:
+                model, _ = load_model(path, model_config={"experts_on_disk": "auto"})
+                budget = model._expert_budget
+                self.assertTrue(budget.auto)
+                self.assertLess(budget.cap, budget.total)
+                got = _run(model, prompt, 4)
+            finally:
+                memory_status.spare_bytes = old_free
+                budget_cls.FLOOR = old_floor
+            self.assertTrue(mx.allclose(got, expected, atol=1e-3, rtol=1e-3).item())
+            # Memory pressure: the cache gives back a quarter at each check.
+            used = budget.used
+            budget.FLOOR = 0
+            budget.auto = True
+            # Not right after the last resize, and below a step's own need.
+            budget.resized, budget.min_slots = 0.0, 1
+            old = memory_status.pressure
+            memory_status.pressure = lambda: memory_status.WARN
+            try:
+                budget.checked = 0
+                budget.fit()
+            finally:
+                memory_status.pressure = old
+            self.assertLess(budget.used, used)
+            self.assertLessEqual(
+                budget.used, max(int(used * 0.75), 2 * layers_nbytes(model))
+            )
+            self.assertTrue(
+                mx.allclose(
+                    _run(model, prompt, 4), expected, atol=1e-3, rtol=1e-3
+                ).item()
+            )
+
+
+class TestResize(unittest.TestCase):
+    def test_resize_with_reads_in_flight(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            _tiny_moe(path)
+            prompt = mx.array([[1, 5, 9, 13, 2, 7, 3, 11, 4, 6]])
+            ref, _ = load_model(path)
+            expected = _run(ref, prompt, 6)
+            model, _ = load_model(path, model_config={"experts_on_disk": 0.5})
+            stores = model._expert_budget.stores
+            _run(model, prompt, 2)
+            # Reads ahead pending, then fewer slots, then more.
+            for s in stores:
+                s.request(range(8), ahead=True)
+            for n in (2, 1, 6):
+                for s in stores:
+                    s.resize(n)
+                    self.assertEqual(s.capacity, n)
+                    self.assertFalse(s.pending)
+                    self.assertLessEqual(len(s.slot_of), n)
+            got = _run(model, prompt, 6)
+            self.assertTrue(mx.allclose(got, expected, atol=1e-3, rtol=1e-3).item())
+
+
+class TestIndependentPasses(unittest.TestCase):
+    def test_lazy_passes_do_not_share_slots(self):
+        # Passes whose inputs don't depend on each other, evaluated at the
+        # end: a slot read into by a later pass must not change an earlier one.
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            _tiny_moe(path)
+            ref, _ = load_model(path)
+            model, _ = load_model(path, model_config={"experts_on_disk": 0.25})
+            mx.random.seed(1)
+            tokens = [mx.random.randint(0, 100, (1, 1)) for _ in range(12)]
+
+            def passes(m):
+                outs = []
+                for t in tokens:
+                    outs.append(m(t, cache=make_prompt_cache(m)))
+                mx.eval(outs)
+                return mx.concatenate(outs)
+
+            self.assertTrue(
+                mx.allclose(passes(model), passes(ref), atol=1e-3, rtol=1e-3).item()
+            )
+
+
+class TestMemoryStatus(unittest.TestCase):
+    def test_counters(self):
+        import sys
+
+        from mlx_lm import memory_status
+
+        if sys.platform != "darwin":
+            self.assertIsNone(memory_status.available_bytes())
+            return
+        free, total = memory_status.available_bytes(), memory_status.total_bytes()
+        self.assertGreater(free, 0)
+        self.assertLess(free, total)
+        self.assertIn(memory_status.pressure(), (1, 2, 4))
 
 
 class TestFilePrefix(unittest.TestCase):

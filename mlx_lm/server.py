@@ -540,11 +540,11 @@ class ModelProvider:
         self.image_inputs = None
 
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
-        if (
-            self.is_distributed
-            and getattr(self.cli_args, "experts_on_disk", None) is not None
+        if self.is_distributed and (
+            getattr(self.cli_args, "experts_on_disk", None) is not None
+            or getattr(self.cli_args, "layers_on_disk", None) is not None
         ):
-            raise ValueError("Experts on disk is not supported in distributed mode")
+            raise ValueError("Weights on disk are not supported in distributed mode")
         if self.is_distributed and (
             adapter_path is not None or draft_model_path is not None
         ):
@@ -579,6 +579,7 @@ class ModelProvider:
                     ),
                     "lazy_towers": getattr(self.cli_args, "lazy_towers", False),
                     "experts_on_disk": getattr(self.cli_args, "experts_on_disk", None),
+                    "layers_on_disk": getattr(self.cli_args, "layers_on_disk", None),
                     **looped_model_config(self.cli_args),
                 },
                 trust_remote_code=self.cli_args.trust_remote_code,
@@ -3518,6 +3519,15 @@ def looped_model_config(cli_args) -> dict:
     return out
 
 
+def _share_or_auto(value):
+    if value.lower() == "auto":
+        return "auto"
+    share = float(value)
+    if not 0 < share <= 1:
+        raise argparse.ArgumentTypeError("SHARE is a number in (0, 1] or 'auto'")
+    return share
+
+
 def make_parser():
     parser = argparse.ArgumentParser(description="MLX Http Server.")
     parser.add_argument(
@@ -3825,12 +3835,23 @@ def make_parser():
     )
     parser.add_argument(
         "--experts-on-disk",
-        type=float,
+        type=_share_or_auto,
         default=None,
         metavar="SHARE",
         help="Experimental: leave a MoE model's routed experts on disk and "
-        "keep SHARE (0-1) of each layer's in memory, read as needed. For a "
+        "keep SHARE (0-1) of them in memory, read as needed, or 'auto': as "
+        "many as the free memory allows, adjusted while it runs. For a "
         "model that doesn't fit memory; slower",
+    )
+    parser.add_argument(
+        "--layers-on-disk",
+        type=_share_or_auto,
+        default=None,
+        metavar="SHARE",
+        help="Experimental: keep SHARE (0-1) of the model's layers in memory "
+        "and read the others from disk each time they run, or 'auto': as "
+        "many in memory as the free memory allows. For a model larger than "
+        "GPU memory; slower",
     )
     return parser
 
