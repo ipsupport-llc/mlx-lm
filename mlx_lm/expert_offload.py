@@ -249,6 +249,7 @@ class _ExpertStore:
         self.addrs = {}
         self.stats = Counter()
         self.reads = 0
+        self.inflight = None  # the last output computed from the slots
         self.lock = threading.Lock()
         self.slot_lock = threading.Lock()
         self.resize(capacity)
@@ -257,12 +258,13 @@ class _ExpertStore:
         """New slot arrays of `capacity`, keeping the most recent experts."""
         capacity = max(1, min(capacity, self.experts))
         with self.slot_lock:
-            for _, f, _ in self.pending.values():
+            for e, (slot, f, _) in list(self.pending.items()):
                 try:
                     f.result()
                 except Exception:
-                    pass
-            self.pending.clear()
+                    del self.pending[e]
+            self._settle()
+            self._drain()
             keep = list(self.slot_of.items())[-capacity:]
             bufs, addrs = {}, {}
             for key, (f, off, stride, dt, shape) in self.slices.items():
@@ -278,6 +280,13 @@ class _ExpertStore:
             for (p, k), b in bufs.items():
                 setattr(getattr(self.glu, p), k, b)
 
+    def _drain(self):
+        """Wait for the GPU work still reading the slots before one is
+        overwritten (an output started with async_eval)."""
+        if self.inflight is not None:
+            mx.eval(self.inflight)
+            self.inflight = None
+
     def _write(self, e, slot):
         for key, (f, off, stride, dt, shape) in self.slices.items():
             dst = (ctypes.c_char * stride).from_address(self.addrs[key] + slot * stride)
@@ -288,6 +297,7 @@ class _ExpertStore:
             return self.free.pop()
         for e in self.slot_of:  # least recent first
             if e not in keep:
+                self._drain()
                 return self.slot_of.pop(e)
         if ahead:
             return None
@@ -396,6 +406,7 @@ class OffloadedSwitchGLU(switch_layers.SwitchGLU):
             y = super().__call__(x, mx.array(lut[idx]))
             # Start it now: the GPU runs it while the next layer is built.
             mx.async_eval(y)
+            store.inflight = y
             return y
         # A prompt that uses more experts than the slots hold.
         arrays = store.arrays(used)

@@ -167,6 +167,28 @@ class TestResize(unittest.TestCase):
             self.assertTrue(mx.allclose(got, expected, atol=1e-3, rtol=1e-3).item())
 
 
+class TestIndependentPasses(unittest.TestCase):
+    def test_lazy_passes_do_not_share_slots(self):
+        # Passes whose inputs don't depend on each other, evaluated at the
+        # end: a slot read into by a later pass must not change an earlier one.
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            _tiny_moe(path)
+            ref, _ = load_model(path)
+            model, _ = load_model(path, model_config={"experts_on_disk": 0.25})
+            mx.random.seed(1)
+            tokens = [mx.random.randint(0, 100, (1, 1)) for _ in range(12)]
+
+            def passes(m):
+                outs = []
+                for t in tokens:
+                    outs.append(m(t, cache=make_prompt_cache(m)))
+                mx.eval(outs)
+                return mx.concatenate(outs)
+
+            self.assertTrue(mx.allclose(passes(model), passes(ref), atol=1e-3, rtol=1e-3).item())
+
+
 class TestMemoryStatus(unittest.TestCase):
     def test_counters(self):
         import sys
