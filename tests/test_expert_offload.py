@@ -199,6 +199,39 @@ class TestIndependentPasses(unittest.TestCase):
             )
 
 
+class TestLayersMoe(unittest.TestCase):
+    def test_qwen4_switch_glu(self):
+        # Qwen4's package uses mlx_lm.layers.moe's own SwitchGLU.
+        from mlx_lm.expert_offload import offload_experts
+        from tests.test_qwen4_mtp import make_model
+
+        def quantized():
+            model = make_model()
+            nn.quantize(
+                model,
+                group_size=32,
+                bits=4,
+                class_predicate=lambda p, m: hasattr(m, "to_quantized")
+                and m.weight.shape[-1] % 32 == 0,
+            )
+            mx.eval(model.parameters())
+            return model
+
+        with tempfile.TemporaryDirectory() as d:
+            ref = quantized()
+            mx.save_safetensors(
+                str(Path(d) / "model.safetensors"), dict(tree_flatten(ref.parameters()))
+            )
+            model = quantized()
+            self.assertEqual(
+                offload_experts(model, d, 0.5), 5
+            )  # 4 layers and the MTP head
+            prompt = mx.array([[5, 9, 2, 7, 3, 11, 4, 8]])
+            self.assertTrue(
+                mx.allclose(model(prompt), ref(prompt), atol=1e-4, rtol=1e-4).item()
+            )
+
+
 class TestMemoryStatus(unittest.TestCase):
     def test_counters(self):
         import sys

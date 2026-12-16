@@ -311,5 +311,19 @@ class TestQwen4MTP(unittest.TestCase):
         self.assertTrue(any(d for _, _, d in got))
 
 
+class TestDraftsOff(unittest.TestCase):
+    def test_zero_drafts_is_plain_decoding(self):
+        from mlx_lm.generate import stream_generate
+        from tests.test_qwen3_5_mtp import Tokenizer
+
+        model = make_model()
+        prompt = mx.array([5, 9, 2, 7, 3, 11])
+        ref = greedy_plain(model, prompt, 10)
+        out = stream_generate(
+            model, Tokenizer(), prompt, max_tokens=10, num_draft_tokens=0
+        )
+        self.assertEqual([r.token for r in out], ref)
+
+
 if __name__ == "__main__":
     unittest.main()
