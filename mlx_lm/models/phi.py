@@ -2,17 +2,18 @@
 
 import math
 from dataclasses import dataclass
+from typing import Dict, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
+from .rope_utils import initialize_rope
 
 
 @dataclass
 class ModelArgs(BaseModelArgs):
     model_type: str = "phi"
-    max_position_embeddings: int = 2048
     vocab_size: int = 51200
     hidden_size: int = 2560
     num_attention_heads: int = 32
@@ -22,6 +23,8 @@ class ModelArgs(BaseModelArgs):
     intermediate_size: int = 10240
     layer_norm_eps: float = 1e-5
     rope_theta: float = 10000.0
+    max_position_embeddings: int = 2048
+    rope_scaling: Optional[Dict[str, Union[float, str]]] = None
 
     def __post_init__(self):
         if self.num_key_value_heads is None:
@@ -59,10 +62,12 @@ class PhiAttention(nn.Module):
             self.num_heads * self.head_dim, self.hidden_size, bias=True
         )
 
-        self.rope = nn.RoPE(
+        self.rope = initialize_rope(
             int(self.partial_rotary_factor * self.head_dim),
-            traditional=False,
-            base=self.rope_theta,
+            self.rope_theta,
+            False,
+            config.rope_scaling,
+            config.max_position_embeddings,
         )
 
     def __call__(self, x, mask=None, cache=None):
