@@ -163,7 +163,8 @@ class TestMuseGlimmerVideo(unittest.TestCase):
         video = [rng.integers(0, 256, (112, 168, 3), dtype=np.uint8) for _ in range(90)]
 
         def fake_decode(blob, pick):
-            idx = pick(len(video), 30.0, 112, 168)
+            idx, size = pick(len(video), 30.0, 112, 168)
+            self.assertEqual(size, (112, 168))
             return [video[i] for i in idx], idx, 30.0
 
         orig = mm.decode_video
@@ -182,6 +183,38 @@ class TestMuseGlimmerVideo(unittest.TestCase):
         self.assertIn(stamp, [prompt[i : i + len(stamp)] for i in range(len(prompt))])
         self.assertEqual(embeds.shape, (len(prompt), TEXT["hidden_size"]))
         self.assertEqual(len(key), len(prompt))
+
+
+class TestRollbackEdges(unittest.TestCase):
+    def test_rollback_at_a_ring_revolution(self):
+        from mlx_lm.models.cache import RotatingKVCache
+
+        c = RotatingKVCache(max_size=12, slack=4)
+        for i in range(24):  # two full revolutions of single-token updates
+            x = mx.full((1, 1, 1, 1), float(i))
+            c.update_and_fetch(x, x)
+        self.assertEqual(c.rollback(1), 1)
+        x = mx.full((1, 1, 1, 1), 100.0)
+        k, _ = c.update_and_fetch(x, x)
+        # the newest token replaced the rolled-back one (23)
+        vals = sorted(np.array(k).reshape(-1).tolist())
+        self.assertNotIn(23.0, vals)
+        self.assertIn(100.0, vals)
+
+    def test_restored_cache_gets_its_slack_back(self):
+        from mlx_lm.models.cache import RotatingKVCache, can_rollback_cache
+
+        model = tiny_model()
+        cache = model.make_cache()
+        restored = [type(c).from_state(c.state) if c.keys is not None else c for c in cache]
+        for c in cache:
+            if isinstance(c, RotatingKVCache):
+                x = mx.zeros((1, 2, 30, 16))
+                c.update_and_fetch(x, x)
+        restored = [type(c).from_state(c.state) for c in cache]
+        self.assertFalse(can_rollback_cache(restored, 15))
+        model.restore_cache_slack(restored)
+        self.assertTrue(can_rollback_cache(restored, 15))
 
 
 class TestMuseGlimmerConfig(unittest.TestCase):

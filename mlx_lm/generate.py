@@ -1654,6 +1654,9 @@ def dflash_generate_step(
     if num_draft_tokens is not None:
         max_drafts = max(0, min(max_drafts, num_draft_tokens))
     cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
+    if hasattr(model, "restore_cache_slack"):
+        # A reloaded or batch-extracted cache lost its slack attribute.
+        model.restore_cache_slack(cache)
     exact_rollback = hasattr(lm, "rollback_speculative_cache") and hasattr(
         lm, "backbone"
     )
@@ -1774,7 +1777,7 @@ def dflash_generate_step(
                                 cache, fixup[1], fixup[2], fixup[3] + 0
                             )
                         else:
-                            trim_prompt_cache(cache, fixup[3] - fixup[2])
+                            rollback_cache(cache, fixup[3] - fixup[2])
                     else:
                         model(fixup[1].reshape(1, 1), cache=cache)
                     mx.eval([c.state for c in cache])

@@ -423,6 +423,14 @@ class Model(nn.Module):
     def n_kv_heads(self):
         return self.args.num_key_value_heads
 
+    def restore_cache_slack(self, cache):
+        """Set the rollback slack on sliding-window caches this model made
+        (a cache rebuilt from its state or a batch has none)."""
+        size = self.args.sliding_window + ROLLBACK_SLACK
+        for c in cache:
+            if isinstance(c, RotatingKVCache) and c.max_size == size and c.keep == 0:
+                c.slack = ROLLBACK_SLACK
+
     def make_cache(self):
         caches = []
         for lt in self.args.layer_types:

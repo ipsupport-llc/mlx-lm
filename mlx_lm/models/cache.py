@@ -572,6 +572,9 @@ class _RotatingKVCacheBase(_BaseCache):
 
 
 class RotatingKVCache(_RotatingKVCacheBase):
+    # Not in `state`: restored caches start at 0 (see restore_cache_slack).
+    slack = 0
+
     def __init__(self, max_size, keep=0, slack=0):
         super().__init__(max_size, keep)
         # Slots beyond the model's attention window (max_size - slack is the
@@ -593,7 +596,7 @@ class RotatingKVCache(_RotatingKVCacheBase):
             return self.trim(n)
         if n > self.slack:
             raise ValueError(f"Can't roll back {n} tokens with a slack of {self.slack}")
-        if self._idx == self.keys.shape[2]:
+        if self.keys.shape[2] > self.max_size:
             # Linear, in temporal order (after a multi-token update).
             new = self._idx - n
             if new < self.max_size and new != self.offset - n:
@@ -604,8 +607,8 @@ class RotatingKVCache(_RotatingKVCacheBase):
             self.values = self.values[..., :new, :]
             self._idx = new
         else:
-            # A full ring: move the write position back; the stale slots are
-            # now the oldest ones, outside the attention window.
+            # A full ring (also at the end of a revolution): move the write
+            # position back; the stale slots are now the oldest ones.
             self._idx -= n
             if self._idx < self.keep:
                 self._idx += self.max_size - self.keep

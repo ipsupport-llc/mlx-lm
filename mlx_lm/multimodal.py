@@ -358,9 +358,18 @@ def extract_videos(messages: List[Any]) -> List[bytes]:
     return videos
 
 
+# Containers a video upload may be: self-contained files only (no playlists
+# or other formats that reference further resources).
+VIDEO_FORMATS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm", "avi", "mpegts", "gif"}
+MAX_VIDEO_FRAME_PIXELS = 3840 * 2160 * 2
+MAX_VIDEO_DECODE_SECONDS = 300
+
+
 def decode_video(blob: bytes, pick) -> Tuple[List[np.ndarray], List[int], float]:
-    """Frames of a video file as RGB uint8 arrays: ``pick(total, fps,
-    height, width)`` gives the frame indices to keep. With PyAV if it is
+    """Frames of a video file as RGB uint8 arrays. ``pick(total, fps, height,
+    width)`` returns the frame indices to keep and their (height, width);
+    each kept frame is resized to it as it is decoded (LANCZOS, as the
+    processor does), so full-size frames are never held. With PyAV if it is
     installed, else the ffmpeg / ffprobe commands. Returns (frames, their
     indices, the video's frame rate)."""
     try:
@@ -370,21 +379,41 @@ def decode_video(blob: bytes, pick) -> Tuple[List[np.ndarray], List[int], float]
     return _decode_video_av(blob, pick)
 
 
+def _check_video(formats: str, height: int, width: int):
+    if not set(formats.split(",")) & VIDEO_FORMATS:
+        raise ValueError(f"Unsupported video container: {formats}.")
+    if height <= 0 or width <= 0 or height * width > MAX_VIDEO_FRAME_PIXELS:
+        raise ValueError(f"Video frames of {width}x{height} are not accepted.")
+
+
+def _resized(image, size):
+    from PIL import Image
+
+    h, w = size
+    if image.size != (w, h):
+        image = image.resize((w, h), Image.Resampling.LANCZOS)
+    return np.asarray(image.convert("RGB"))
+
+
 def _decode_video_av(blob, pick):
     import av
 
+    deadline = time.monotonic() + MAX_VIDEO_DECODE_SECONDS
     try:
-        with av.open(io.BytesIO(blob)) as c:
+        with av.open(io.BytesIO(blob), options={"protocol_whitelist": "file"}) as c:
             stream = c.streams.video[0]
+            height, width = stream.codec_context.height, stream.codec_context.width
+            _check_video(c.format.name, height, width)
             fps = float(stream.average_rate or stream.guessed_rate or 0)
             total = stream.frames or sum(1 for p in c.demux(stream) if p.size)
-            height, width = stream.codec_context.height, stream.codec_context.width
-        indices = pick(total, fps, height, width)
+        indices, size = pick(total, fps, height, width)
         wanted, frames, kept = set(indices), [], []
-        with av.open(io.BytesIO(blob)) as c:
-            for i, frame in enumerate(c.decode(video=0)):
+        with av.open(io.BytesIO(blob), options={"protocol_whitelist": "file"}) as c:
+            for i, frame in enumerate(c.decode(c.streams.video[0])):
+                if time.monotonic() > deadline:
+                    raise ValueError("Decoding the video took too long.")
                 if i in wanted:
-                    frames.append(frame.to_ndarray(format="rgb24"))
+                    frames.append(_resized(frame.to_image(), size))
                     kept.append(i)
                 if i >= indices[-1]:
                     break
@@ -402,6 +431,8 @@ def _decode_video_ffmpeg(blob, pick):
     import subprocess
     import tempfile
 
+    from PIL import Image
+
     if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
         raise ValueError("Video input needs PyAV (pip install av) or ffmpeg on PATH.")
     with tempfile.NamedTemporaryFile(suffix=".video") as f:
@@ -409,33 +440,49 @@ def _decode_video_ffmpeg(blob, pick):
         f.flush()
         try:
             probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
-                 "-show_entries", "stream=nb_read_packets,avg_frame_rate,width,height",
+                ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                 "-select_streams", "v:0", "-count_packets",
+                 "-show_entries", "stream=nb_read_packets,avg_frame_rate,width,height:format=format_name",
                  "-of", "json", f.name],
                 capture_output=True, check=True, timeout=120,
             )
-            st = json.loads(probe.stdout)["streams"][0]
+            info = json.loads(probe.stdout)
+            st = info["streams"][0]
+            height, width = int(st["height"]), int(st["width"])
+            _check_video(info["format"]["format_name"], height, width)
             num, _, den = st.get("avg_frame_rate", "0/1").partition("/")
-            fps = float(num) / float(den or 1) if float(den or 1) else 0.0
-            total, height, width = int(st["nb_read_packets"]), int(st["height"]), int(st["width"])
-            indices = pick(total, fps, height, width)
-            select = "+".join(f"eq(n\\,{i})" for i in indices)
-            raw = subprocess.run(
-                ["ffmpeg", "-v", "error", "-i", f.name, "-vf", f"select={select}",
-                 "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
-                capture_output=True, check=True, timeout=600,
-            ).stdout
+            fps = float(num) / float(den) if float(den or 0) else 0.0
+            total = int(st["nb_read_packets"])
         except subprocess.CalledProcessError as e:
-            raise ValueError(f"Could not decode the video: {e.stderr.decode()[-300:]}") from e
-        except (KeyError, IndexError, json.JSONDecodeError) as e:
+            raise ValueError(f"Could not read the video: {e.stderr.decode()[-300:]}") from e
+        except (KeyError, IndexError, ValueError, json.JSONDecodeError) as e:
+            if isinstance(e, ValueError) and str(e).startswith(("Unsupported", "Video frames")):
+                raise
             raise ValueError("Could not read the video's stream info.") from e
-    size = height * width * 3
-    n = len(raw) // size
-    if n == 0:
+        indices, size = pick(total, fps, height, width)
+        select = "+".join(f"eq(n\\,{i})" for i in indices)
+        cmd = ["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", f.name,
+               "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        frame_bytes = height * width * 3
+        frames = []
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + MAX_VIDEO_DECODE_SECONDS
+        try:
+            while len(frames) < len(indices):
+                if time.monotonic() > deadline:
+                    raise ValueError("Decoding the video took too long.")
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                image = Image.frombuffer("RGB", (width, height), raw, "raw", "RGB", 0, 1)
+                frames.append(_resized(image, size))
+        finally:
+            proc.kill()
+            proc.wait()
+    if not frames:
         raise ValueError("The video has no frames.")
-    frames = [np.frombuffer(raw[k * size : (k + 1) * size], np.uint8).reshape(height, width, 3)
-              for k in range(n)]
-    return frames, list(indices[:n]), fps
+    return frames, list(indices[: len(frames)]), fps
 
 
 def _check_image(blob: bytes) -> int:
@@ -1308,6 +1355,11 @@ class MuseGlimmerImageInputs:
             self.video = VideoProcessor.from_config(
                 processor_config, model.args.vision_config or {}
             )
+            # One ratio for the prompt and the tower (the vision config's,
+            # else the processor's, as the reference resolves it).
+            model.vision_tower.config.video_compression_ratio = (
+                self.video.video_compression_ratio
+            )
             self.video_id = video_id
             self.vstart, self.vsep, self.vend = (
                 token_ids[VIDEO_START], token_ids[VIDEO_SEP], token_ids[VIDEO_END]
@@ -1333,9 +1385,10 @@ class MuseGlimmerImageInputs:
                     vp.num_frames,
                     vp.temporal_patch_size * max(1, budget // max(1, per_pair)),
                 )
-                return sample_frame_indices(
+                indices = sample_frame_indices(
                     total, fps, vp.fps, max_frames, vp.temporal_patch_size
                 )
+                return indices, (th, tw)
 
             frames, indices, fps = decode_video(blob, pick)
             patches, grid, times = vp.preprocess(frames, indices, fps)
