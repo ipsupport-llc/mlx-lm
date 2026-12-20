@@ -86,6 +86,33 @@ class TestMuseGlimmerVision(unittest.TestCase):
             out = pe(mx.zeros((n, 3)), np.array([grid]))
             np.testing.assert_allclose(np.array(out[:, 0]), want, atol=1e-5)
 
+    def test_position_table_ij_reads_height_first(self):
+        # Glimmer 1.5 (use_ij_pos_encoding): patch (h, w) reads the table at
+        # (h, w), the vLLM / llama.cpp "ij" layout.
+        c = VisionConfig(
+            hidden_size=1,
+            pos_emb_height=4,
+            pos_emb_width=4,
+            patch_size=1,
+            patch_temporal=1,
+            num_attention_heads=1,
+            num_hidden_layers=1,
+            use_ij_pos_encoding=True,
+        )
+        self.assertTrue(VisionConfig.from_dict({**VISION, "use_ij_pos_encoding": True}).use_ij_pos_encoding)
+        pe = PatchEmbed(c)
+        pe.patch_embedding.weight = mx.zeros_like(pe.patch_embedding.weight)
+        pe.position_embedding_table.weight = mx.arange(16, dtype=mx.float32)[:, None]
+        expected = {
+            (1, 2, 4): [2.0, 3.0, 4.0, 5.0, 10.0, 11.0, 12.0, 13.0],
+            (1, 4, 2): [0.5, 2.5, 4.5, 6.5, 8.5, 10.5, 12.5, 14.5],
+            (1, 4, 4): list(range(16)),
+        }
+        for grid, want in expected.items():
+            n = grid[0] * grid[1] * grid[2]
+            out = pe(mx.zeros((n, 3)), np.array([grid]))
+            np.testing.assert_allclose(np.array(out[:, 0]), want, atol=1e-5)
+
     def test_images_in_the_prompt(self):
         model = tiny_model()
         grid = np.array([[1, 8, 12], [1, 6, 4]])

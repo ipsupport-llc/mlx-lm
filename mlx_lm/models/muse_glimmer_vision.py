@@ -35,6 +35,9 @@ class VisionConfig:
     layer_norm_eps: float = 1e-5
     layer_types: list = field(default_factory=list)
     rope_theta: float = 10000.0
+    # Glimmer 1.5+: the position table is sampled with meshgrid indexing="ij";
+    # 1.0 used indexing="xy", which swaps height and width.
+    use_ij_pos_encoding: bool = False
 
     def __post_init__(self):
         if not self.layer_types:
@@ -227,14 +230,16 @@ class PatchEmbed(nn.Module):
             config.pos_emb_height * config.pos_emb_width, config.hidden_size
         )
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def __call__(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
         embeddings = self.patch_embedding(pixel_values)
-        # Patch (h, w) reads the table at (w, h), as the reference does
+        # 1.0: patch (h, w) reads the table at (w, h), as the reference does
         # (transformers passes grid_thw[:, [0, 2, 1]]): it matters for
-        # non-square images.
+        # non-square images. 1.5 (use_ij_pos_encoding) reads it at (h, w).
+        grid = grid_thw if self.use_ij_pos_encoding else grid_thw[:, [0, 2, 1]]
         indices, weights = get_interpolation_indices_weights(
-            grid_thw[:, [0, 2, 1]], self.num_grid_per_side
+            grid, self.num_grid_per_side
         )
         pos = self.position_embedding_table(indices) * weights[:, :, None]
         return embeddings + pos.sum(axis=1).astype(embeddings.dtype)
