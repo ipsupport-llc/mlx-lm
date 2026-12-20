@@ -34,6 +34,10 @@ TOKENIZER_DEFAULTS = {
 }
 
 
+# Sliding-window cache slots kept beyond the window (DFlash 2 blocks are 16).
+ROLLBACK_SLACK = 16
+
+
 @dataclass
 class ModelArgs(BaseModelArgs):
     model_type: str = "muse_glimmer"
@@ -385,8 +389,14 @@ class Model(nn.Module):
         caches = []
         for lt in self.args.layer_types:
             if lt == "sliding_attention":
+                # 16 slots past the window (masked out, see _masks): a
+                # speculative block can be rolled back after the window fills.
                 caches.append(
-                    RotatingKVCache(max_size=self.args.sliding_window, keep=0)
+                    RotatingKVCache(
+                        max_size=self.args.sliding_window + ROLLBACK_SLACK,
+                        keep=0,
+                        slack=ROLLBACK_SLACK,
+                    )
                 )
             else:
                 caches.append(KVCache())

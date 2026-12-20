@@ -131,6 +131,33 @@ def stays_trimmable(cache: List[Any]) -> bool:
     return all(ok(c) for c in cache if c is not None)
 
 
+def can_rollback_cache(cache: List[Any], n: int) -> bool:
+    """Every layer can drop its last `n` tokens at any length: trimmable
+    caches, and sliding windows with at least `n` slots of slack."""
+
+    def ok(c):
+        if isinstance(c, CacheList):
+            return all(ok(x) for x in c.caches)
+        if isinstance(c, RotatingKVCache):
+            return getattr(c, "slack", 0) >= n
+        return c.is_trimmable() and not isinstance(c, _RotatingKVCacheBase)
+
+    return all(ok(c) for c in cache if c is not None)
+
+
+def rollback_cache(cache: List[Any], n: int):
+    """Drop the last `n` tokens of every layer (see can_rollback_cache)."""
+    for c in cache:
+        if c is None:
+            continue
+        if isinstance(c, CacheList):
+            rollback_cache(c.caches, n)
+        elif isinstance(c, RotatingKVCache):
+            c.rollback(n)
+        else:
+            c.trim(n)
+
+
 def trim_prompt_cache(cache: List[Any], num_tokens: int) -> List[Any]:
     """
     Trim the model's cache by the given number of tokens.
@@ -545,8 +572,45 @@ class _RotatingKVCacheBase(_BaseCache):
 
 
 class RotatingKVCache(_RotatingKVCacheBase):
-    def __init__(self, max_size, keep=0):
+    def __init__(self, max_size, keep=0, slack=0):
         super().__init__(max_size, keep)
+        # Slots beyond the model's attention window (max_size - slack is the
+        # window the model masks to): up to `slack` tokens can be rolled back
+        # even after the buffer wraps (speculative decoding, see rollback).
+        self.slack = slack
+
+    def can_rollback(self, n):
+        return self.offset < self.max_size or n <= self.slack
+
+    def rollback(self, n):
+        """Drop the last `n` tokens. Unlike trim, also valid once the buffer
+        holds more than max_size tokens, for n <= slack and a model that masks
+        attention to max_size - slack (the stale slots then fall outside it)."""
+        n = min(self.offset, n)
+        if n == 0 or self.keys is None:
+            return n
+        if self.offset < self.max_size:
+            return self.trim(n)
+        if n > self.slack:
+            raise ValueError(f"Can't roll back {n} tokens with a slack of {self.slack}")
+        if self._idx == self.keys.shape[2]:
+            # Linear, in temporal order (after a multi-token update).
+            new = self._idx - n
+            if new < self.max_size and new != self.offset - n:
+                # Fewer than max_size tokens left of a window that already
+                # dropped older ones.
+                raise ValueError("Rolled back past the window")
+            self.keys = self.keys[..., :new, :]
+            self.values = self.values[..., :new, :]
+            self._idx = new
+        else:
+            # A full ring: move the write position back; the stale slots are
+            # now the oldest ones, outside the attention window.
+            self._idx -= n
+            if self._idx < self.keep:
+                self._idx += self.max_size - self.keep
+        self.offset -= n
+        return n
 
     def _trim(self, trim_size, v, append=None):
         to_cat = []

@@ -28,6 +28,8 @@ from .models.cache import (
     load_prompt_cache,
     make_prompt_cache,
     quantized_head_dims,
+    can_rollback_cache,
+    rollback_cache,
     stays_trimmable,
     trim_prompt_cache,
 )
@@ -1655,8 +1657,11 @@ def dflash_generate_step(
     exact_rollback = hasattr(lm, "rollback_speculative_cache") and hasattr(
         lm, "backbone"
     )
-    if not exact_rollback and not stays_trimmable(cache):
-        # A sliding window stops being trimmable once full.
+    if not exact_rollback and not (
+        stays_trimmable(cache) or can_rollback_cache(cache, max_drafts)
+    ):
+        # A sliding window stops being trimmable once full, unless it keeps
+        # enough slots beyond the attention window (RotatingKVCache.slack).
         raise ValueError("The model's cache can't be rolled back for DFlash.")
     draft_model.bind(model)
     draft_cache = draft_model.make_cache()
@@ -1674,7 +1679,7 @@ def dflash_generate_step(
         if exact_rollback:
             lm.rollback_speculative_cache(cache, sink, keep, block)
         elif block > keep:
-            trim_prompt_cache(cache, block - keep)
+            rollback_cache(cache, block - keep)
 
     def _sample(logits):
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
