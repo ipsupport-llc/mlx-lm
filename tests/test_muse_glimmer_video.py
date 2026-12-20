@@ -184,5 +184,17 @@ class TestMuseGlimmerVideo(unittest.TestCase):
         self.assertEqual(len(key), len(prompt))
 
 
+class TestMuseGlimmerConfig(unittest.TestCase):
+    def test_save_config_keeps_vision(self):
+        import json
+        import tempfile
+
+        from mlx_lm.utils import save_config
+
+        with tempfile.TemporaryDirectory() as d:
+            save_config({"model_type": "muse_glimmer", "vision_config": VISION}, f"{d}/config.json")
+            self.assertEqual(json.load(open(f"{d}/config.json"))["vision_config"], VISION)
+
+
 if __name__ == "__main__":
     unittest.main()
