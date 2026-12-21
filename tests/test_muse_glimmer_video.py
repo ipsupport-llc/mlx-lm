@@ -63,11 +63,20 @@ class TestMuseGlimmerVideo(unittest.TestCase):
             n = int(total * fps / avg_fps)
             n = min(max(tp, n), max_frames, total)
             n = max(tp, (n // tp) * tp)
-            return np.linspace(0, total - 1, n, dtype=np.float64).astype(np.int64).tolist()
+            return (
+                np.linspace(0, total - 1, n, dtype=np.float64).astype(np.int64).tolist()
+            )
 
-        for total, avg in ((300, 30.0), (7, 25.0), (1801, 29.97), (2, 1.0), (5000, 60.0)):
+        for total, avg in (
+            (300, 30.0),
+            (7, 25.0),
+            (1801, 29.97),
+            (2, 1.0),
+            (5000, 60.0),
+        ):
             self.assertEqual(
-                sample_frame_indices(total, avg, 2.0, 600, 2), ref(total, avg, 2.0, 600, 2)
+                sample_frame_indices(total, avg, 2.0, 600, 2),
+                ref(total, avg, 2.0, 600, 2),
             )
 
     def test_patch_layout_and_timestamps(self):
@@ -105,7 +114,9 @@ class TestMuseGlimmerVideo(unittest.TestCase):
         import mlx_lm.models.muse_glimmer_vision as mv
 
         try:
-            mv.get_pixel_shuffle_index = lambda g, m: mx.arange(int(np.prod(g, -1).sum()))
+            mv.get_pixel_shuffle_index = lambda g, m: mx.arange(
+                int(np.prod(g, -1).sum())
+            )
             tower.merge_size = 1
             raw = tower(pixels, grid)  # [t*h*w, C], ln_post applied, no pooling
         finally:
@@ -114,7 +125,11 @@ class TestMuseGlimmerVideo(unittest.TestCase):
         pooled, pgrid = pool_frames(raw, grid, 2)
         idx = get_pixel_shuffle_index(pgrid, 2)
         x = pooled[idx]
-        x = x.reshape(-1, 4, x.shape[-1]).transpose(0, 2, 1).reshape(-1, x.shape[-1] * 4)
+        x = (
+            x.reshape(-1, 4, x.shape[-1])
+            .transpose(0, 2, 1)
+            .reshape(-1, x.shape[-1] * 4)
+        )
         x = model.vision_projection(model.vision_adapter(x))
         want = mx.fast.rms_norm(x, None, model.model.embed_eps)
         np.testing.assert_allclose(np.array(feats), np.array(want), atol=1e-4)
@@ -137,7 +152,17 @@ class TestMuseGlimmerVideo(unittest.TestCase):
             extract_videos([{"role": "user", "content": [{"type": "video"}]}])
         with self.assertRaises(ValueError):
             extract_videos(
-                [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "http://x/v.mp4"}}]}]
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {"url": "http://x/v.mp4"},
+                            }
+                        ],
+                    }
+                ]
             )
 
     def test_prompt_span(self):
@@ -206,7 +231,9 @@ class TestRollbackEdges(unittest.TestCase):
 
         model = tiny_model()
         cache = model.make_cache()
-        restored = [type(c).from_state(c.state) if c.keys is not None else c for c in cache]
+        restored = [
+            type(c).from_state(c.state) if c.keys is not None else c for c in cache
+        ]
         for c in cache:
             if isinstance(c, RotatingKVCache):
                 x = mx.zeros((1, 2, 30, 16))
@@ -225,8 +252,13 @@ class TestMuseGlimmerConfig(unittest.TestCase):
         from mlx_lm.utils import save_config
 
         with tempfile.TemporaryDirectory() as d:
-            save_config({"model_type": "muse_glimmer", "vision_config": VISION}, f"{d}/config.json")
-            self.assertEqual(json.load(open(f"{d}/config.json"))["vision_config"], VISION)
+            save_config(
+                {"model_type": "muse_glimmer", "vision_config": VISION},
+                f"{d}/config.json",
+            )
+            self.assertEqual(
+                json.load(open(f"{d}/config.json"))["vision_config"], VISION
+            )
 
 
 if __name__ == "__main__":

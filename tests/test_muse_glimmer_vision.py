@@ -99,7 +99,11 @@ class TestMuseGlimmerVision(unittest.TestCase):
             num_hidden_layers=1,
             use_ij_pos_encoding=True,
         )
-        self.assertTrue(VisionConfig.from_dict({**VISION, "use_ij_pos_encoding": True}).use_ij_pos_encoding)
+        self.assertTrue(
+            VisionConfig.from_dict(
+                {**VISION, "use_ij_pos_encoding": True}
+            ).use_ij_pos_encoding
+        )
         pe = PatchEmbed(c)
         pe.patch_embedding.weight = mx.zeros_like(pe.patch_embedding.weight)
         pe.position_embedding_table.weight = mx.arange(16, dtype=mx.float32)[:, None]

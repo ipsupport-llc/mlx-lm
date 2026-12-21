@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 
 import mlx.core as mx
 import mlx.nn as nn
-
 import numpy as np
 
 
@@ -345,7 +344,9 @@ class VisionModel(nn.Module):
         ratio = int(self.config.video_compression_ratio or 1)
         pool = math.isqrt(ratio)
         if ratio < 1 or pool * pool != ratio:
-            raise ValueError(f"video_compression_ratio must be a perfect square, got {ratio}")
+            raise ValueError(
+                f"video_compression_ratio must be a perfect square, got {ratio}"
+            )
         return pool
 
     def __call__(
@@ -357,7 +358,9 @@ class VisionModel(nn.Module):
         grid_thw = np.asarray(grid_thw)
         div = self.merge_size * pool_factor
         if np.any(grid_thw[:, 1] % div) or np.any(grid_thw[:, 2] % div):
-            raise ValueError(f"Vision grid {grid_thw.tolist()} isn't divisible by {div}")
+            raise ValueError(
+                f"Vision grid {grid_thw.tolist()} isn't divisible by {div}"
+            )
         cu_seqlens = get_cu_seqlens(grid_thw)
         window_index, cu_window_seqlens = get_window_index(
             grid_thw, self.window_size, self.config.patch_size

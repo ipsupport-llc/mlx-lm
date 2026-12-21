@@ -49,7 +49,9 @@ class TestRotatingRollback(unittest.TestCase):
         for _ in range(120):
             k = int(rng.integers(1, 16))
             accept = int(rng.integers(1, k + 1))
-            block = tokens[pos : pos + accept] + rng.integers(0, 200, k - accept).tolist()
+            block = (
+                tokens[pos : pos + accept] + rng.integers(0, 200, k - accept).tolist()
+            )
             model(mx.array([block]), cache=cache)
             rollback_cache(cache, k - accept)
             pos += accept

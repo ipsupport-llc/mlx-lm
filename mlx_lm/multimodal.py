@@ -360,7 +360,19 @@ def extract_videos(messages: List[Any]) -> List[bytes]:
 
 # Containers a video upload may be: self-contained files only (no playlists
 # or other formats that reference further resources).
-VIDEO_FORMATS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm", "avi", "mpegts", "gif"}
+VIDEO_FORMATS = {
+    "mov",
+    "mp4",
+    "m4a",
+    "3gp",
+    "3g2",
+    "mj2",
+    "matroska",
+    "webm",
+    "avi",
+    "mpegts",
+    "gif",
+}
 MAX_VIDEO_FRAME_PIXELS = 3840 * 2160 * 2
 MAX_VIDEO_DECODE_SECONDS = 300
 
@@ -440,11 +452,24 @@ def _decode_video_ffmpeg(blob, pick):
         f.flush()
         try:
             probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
-                 "-select_streams", "v:0", "-count_packets",
-                 "-show_entries", "stream=nb_read_packets,avg_frame_rate,width,height:format=format_name",
-                 "-of", "json", f.name],
-                capture_output=True, check=True, timeout=120,
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-select_streams",
+                    "v:0",
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=nb_read_packets,avg_frame_rate,width,height:format=format_name",
+                    "-of",
+                    "json",
+                    f.name,
+                ],
+                capture_output=True,
+                check=True,
+                timeout=120,
             )
             info = json.loads(probe.stdout)
             st = info["streams"][0]
@@ -454,16 +479,37 @@ def _decode_video_ffmpeg(blob, pick):
             fps = float(num) / float(den) if float(den or 0) else 0.0
             total = int(st["nb_read_packets"])
         except subprocess.CalledProcessError as e:
-            raise ValueError(f"Could not read the video: {e.stderr.decode()[-300:]}") from e
+            raise ValueError(
+                f"Could not read the video: {e.stderr.decode()[-300:]}"
+            ) from e
         except (KeyError, IndexError, ValueError, json.JSONDecodeError) as e:
-            if isinstance(e, ValueError) and str(e).startswith(("Unsupported", "Video frames")):
+            if isinstance(e, ValueError) and str(e).startswith(
+                ("Unsupported", "Video frames")
+            ):
                 raise
             raise ValueError("Could not read the video's stream info.") from e
         indices, size = pick(total, fps, height, width)
         select = "+".join(f"eq(n\\,{i})" for i in indices)
-        cmd = ["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", f.name,
-               "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            f.name,
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"select={select}",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
         frame_bytes = height * width * 3
         frames = []
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -475,7 +521,9 @@ def _decode_video_ffmpeg(blob, pick):
                 raw = proc.stdout.read(frame_bytes)
                 if len(raw) < frame_bytes:
                     break
-                image = Image.frombuffer("RGB", (width, height), raw, "raw", "RGB", 0, 1)
+                image = Image.frombuffer(
+                    "RGB", (width, height), raw, "raw", "RGB", 0, 1
+                )
                 frames.append(_resized(image, size))
         finally:
             proc.kill()
@@ -678,7 +726,12 @@ def extract_images(messages: List[Any]) -> List[bytes]:
             # Only this function makes those: a client's would render an
             # image placeholder with no image behind it.
             raise ValueError("Send images as image_url parts.")
-        if "image_url" in types and not types <= {"text", "image_url", "audio", "video"}:
+        if "image_url" in types and not types <= {
+            "text",
+            "image_url",
+            "audio",
+            "video",
+        }:
             # They'd reach the chat template as raw special tokens.
             raise ValueError(
                 "Only text, image_url and input_audio parts are supported together with images."
@@ -1349,8 +1402,10 @@ class MuseGlimmerImageInputs:
         self.end_id = token_ids[IMAGE_END]
         self.video = None
         video_id = getattr(model.args, "video_token_id", None)
-        if video_id is not None and tokenizer is not None and all(
-            t in token_ids for t in (VIDEO_START, VIDEO_SEP, VIDEO_END)
+        if (
+            video_id is not None
+            and tokenizer is not None
+            and all(t in token_ids for t in (VIDEO_START, VIDEO_SEP, VIDEO_END))
         ):
             self.video = VideoProcessor.from_config(
                 processor_config, model.args.vision_config or {}
@@ -1362,7 +1417,9 @@ class MuseGlimmerImageInputs:
             )
             self.video_id = video_id
             self.vstart, self.vsep, self.vend = (
-                token_ids[VIDEO_START], token_ids[VIDEO_SEP], token_ids[VIDEO_END]
+                token_ids[VIDEO_START],
+                token_ids[VIDEO_SEP],
+                token_ids[VIDEO_END],
             )
             self.tokenizer = tokenizer
 
@@ -1376,6 +1433,7 @@ class MuseGlimmerImageInputs:
         vp, out = self.video, []
         budget = MAX_VIDEO_TOKENS // max(1, len(videos))
         for blob in videos:
+
             def pick(total, fps, height, width):
                 th, tw = vp.frame_grid(height, width)
                 per_pair = vp.tokens_per_pair(
@@ -1394,9 +1452,13 @@ class MuseGlimmerImageInputs:
             patches, grid, times = vp.preprocess(frames, indices, fps)
             n = vp.tokens_per_pair(grid)
             span, key_span = [self.vstart], [self.vstart]
-            key = _IMAGE_KEY_BASE + int.from_bytes(hashlib.sha256(blob).digest()[:5], "big")
+            key = _IMAGE_KEY_BASE + int.from_bytes(
+                hashlib.sha256(blob).digest()[:5], "big"
+            )
             for g, ts in enumerate(times):
-                stamp = self.tokenizer.encode(f"Time: {ts:.1f}s", add_special_tokens=False)
+                stamp = self.tokenizer.encode(
+                    f"Time: {ts:.1f}s", add_special_tokens=False
+                )
                 end = self.vsep if g < len(times) - 1 else self.vend
                 span += stamp + [self.video_id] * n + [end]
                 key_span += stamp + [key] * n + [end]
@@ -1415,7 +1477,9 @@ class MuseGlimmerImageInputs:
             )
         if videos and self.video is None:
             raise ValueError("This model does not accept video inputs.")
-        n_video = sum(1 for t in prompt if self.video is not None and t == self.video_id)
+        n_video = sum(
+            1 for t in prompt if self.video is not None and t == self.video_id
+        )
         if n_video != len(videos):
             raise ValueError(
                 f"Chat template produced {n_video} video placeholder(s) for {len(videos)} video(s)."

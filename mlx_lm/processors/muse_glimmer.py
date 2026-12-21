@@ -134,8 +134,14 @@ class VideoProcessor:
         compression ratio from the vision config when it has one."""
         cfg = processor_config.get("video_processor", processor_config)
         kwargs = {}
-        for k in ("patch_size", "merge_size", "temporal_patch_size",
-                  "max_video_frame_tokens", "num_frames", "video_compression_ratio"):
+        for k in (
+            "patch_size",
+            "merge_size",
+            "temporal_patch_size",
+            "max_video_frame_tokens",
+            "num_frames",
+            "video_compression_ratio",
+        ):
             if k in cfg:
                 kwargs[k] = int(cfg[k])
         if "fps" in cfg:
@@ -144,7 +150,9 @@ class VideoProcessor:
             if k in cfg:
                 kwargs[k] = tuple(float(v) for v in cfg[k])
         if vision_config and vision_config.get("video_compression_ratio"):
-            kwargs["video_compression_ratio"] = int(vision_config["video_compression_ratio"])
+            kwargs["video_compression_ratio"] = int(
+                vision_config["video_compression_ratio"]
+            )
         return cls(**kwargs)
 
     @property
@@ -181,10 +189,14 @@ class VideoProcessor:
         out = []
         for f in frames:
             if f.shape[:2] != (th, tw):
-                f = np.asarray(Image.fromarray(f).resize((tw, th), Image.Resampling.LANCZOS))
+                f = np.asarray(
+                    Image.fromarray(f).resize((tw, th), Image.Resampling.LANCZOS)
+                )
             out.append(f)
         x = np.stack(out).astype(np.float32) / 255.0
-        x = (x - np.array(self.image_mean, np.float32)) / np.array(self.image_std, np.float32)
+        x = (x - np.array(self.image_mean, np.float32)) / np.array(
+            self.image_std, np.float32
+        )
         t, gh, gw = len(out) // tp, th // p, tw // p
         # [t, tp, gh, p, gw, p, C] -> [t, gh, gw, tp, C, p, p]: each patch
         # laid out (temporal, channel, row, column), as for images.
@@ -195,4 +207,6 @@ class VideoProcessor:
         return patches, np.array([t, gh, gw]), times
 
     def tokens_per_pair(self, grid: np.ndarray) -> int:
-        return int(grid[1] * grid[2]) // (self.merge_size**2 * self.video_compression_ratio)
+        return int(grid[1] * grid[2]) // (
+            self.merge_size**2 * self.video_compression_ratio
+        )
