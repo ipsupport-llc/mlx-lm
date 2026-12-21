@@ -54,6 +54,14 @@ from typing import Any, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
+from .processors.muse_glimmer import (
+    VIDEO_END,
+    VIDEO_SEP,
+    VIDEO_START,
+    VideoProcessor,
+    sample_frame_indices,
+)
+
 # Pseudo token ids for image positions in prompt-cache keys only. Far above
 # any real vocabulary so they can never collide with a real token.
 _IMAGE_KEY_BASE = 1 << 40
@@ -299,6 +307,232 @@ def _image_bytes_from_url(url: str) -> bytes:
     raise ValueError(f"Unsupported image URL scheme: {url[:32]}...")
 
 
+MAX_VIDEOS = 2
+MAX_VIDEO_BYTES = 256 * 1024 * 1024
+# Vision tokens all videos of a request may add (the checkpoint allows 600
+# frames x 256 tokens per frame pair; prefill on a laptop wants far fewer):
+# longer videos are sampled more sparsely.
+MAX_VIDEO_TOKENS = 16384
+
+
+def extract_videos(messages: List[Any]) -> List[bytes]:
+    """Collect video files from ``video_url`` content parts (base64 data:
+    URIs), in order, and rewrite those parts in place to ``{"type":
+    "video"}`` for the chat template. ValueError (a 400) for anything
+    malformed."""
+    videos: List[bytes] = []
+    if not isinstance(messages, list):
+        return videos
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for i, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "video":
+                # Only this function makes those.
+                raise ValueError("Send videos as video_url parts.")
+            if part.get("type") not in ("video_url", "input_video"):
+                continue
+            if len(videos) >= MAX_VIDEOS:
+                raise ValueError(f"At most {MAX_VIDEOS} videos per request.")
+            ref = part.get(part["type"])
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            if not isinstance(url, str) or not url.startswith("data:"):
+                raise ValueError("Send a video as a data: URI (base64).")
+            try:
+                _, b64 = url.split(",", 1)
+            except ValueError:
+                raise ValueError("Malformed video data URI.") from None
+            if len(b64) > MAX_VIDEO_BYTES * 4 // 3 + 4096:
+                raise ValueError(f"A video is larger than {MAX_VIDEO_BYTES} bytes.")
+            try:
+                blob = base64.b64decode("".join(b64.split()), validate=True)
+            except Exception as e:
+                raise ValueError(f"video_url data isn't base64: {e}") from e
+            if len(blob) > MAX_VIDEO_BYTES:
+                raise ValueError(f"A video is larger than {MAX_VIDEO_BYTES} bytes.")
+            videos.append(blob)
+            content[i] = {"type": "video"}
+    return videos
+
+
+# Containers a video upload may be: self-contained files only (no playlists
+# or other formats that reference further resources).
+VIDEO_FORMATS = {
+    "mov",
+    "mp4",
+    "m4a",
+    "3gp",
+    "3g2",
+    "mj2",
+    "matroska",
+    "webm",
+    "avi",
+    "mpegts",
+    "gif",
+}
+MAX_VIDEO_FRAME_PIXELS = 3840 * 2160 * 2
+MAX_VIDEO_DECODE_SECONDS = 300
+
+
+def decode_video(blob: bytes, pick) -> Tuple[List[np.ndarray], List[int], float]:
+    """Frames of a video file as RGB uint8 arrays. ``pick(total, fps, height,
+    width)`` returns the frame indices to keep and their (height, width);
+    each kept frame is resized to it as it is decoded (LANCZOS, as the
+    processor does), so full-size frames are never held. With PyAV if it is
+    installed, else the ffmpeg / ffprobe commands. Returns (frames, their
+    indices, the video's frame rate)."""
+    try:
+        import av  # noqa: F401
+    except ImportError:
+        return _decode_video_ffmpeg(blob, pick)
+    return _decode_video_av(blob, pick)
+
+
+def _check_video(formats: str, height: int, width: int):
+    if not set(formats.split(",")) & VIDEO_FORMATS:
+        raise ValueError(f"Unsupported video container: {formats}.")
+    if height <= 0 or width <= 0 or height * width > MAX_VIDEO_FRAME_PIXELS:
+        raise ValueError(f"Video frames of {width}x{height} are not accepted.")
+
+
+def _resized(image, size):
+    from PIL import Image
+
+    h, w = size
+    if image.size != (w, h):
+        image = image.resize((w, h), Image.Resampling.LANCZOS)
+    return np.asarray(image.convert("RGB"))
+
+
+def _decode_video_av(blob, pick):
+    import av
+
+    deadline = time.monotonic() + MAX_VIDEO_DECODE_SECONDS
+    try:
+        with av.open(io.BytesIO(blob), options={"protocol_whitelist": "file"}) as c:
+            stream = c.streams.video[0]
+            height, width = stream.codec_context.height, stream.codec_context.width
+            _check_video(c.format.name, height, width)
+            fps = float(stream.average_rate or stream.guessed_rate or 0)
+            total = stream.frames or sum(1 for p in c.demux(stream) if p.size)
+        indices, size = pick(total, fps, height, width)
+        wanted, frames, kept = set(indices), [], []
+        with av.open(io.BytesIO(blob), options={"protocol_whitelist": "file"}) as c:
+            for i, frame in enumerate(c.decode(c.streams.video[0])):
+                if time.monotonic() > deadline:
+                    raise ValueError("Decoding the video took too long.")
+                if i in wanted:
+                    frames.append(_resized(frame.to_image(), size))
+                    kept.append(i)
+                if i >= indices[-1]:
+                    break
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"Could not decode the video: {e}") from e
+    if not frames:
+        raise ValueError("The video has no frames.")
+    return frames, kept, fps
+
+
+def _decode_video_ffmpeg(blob, pick):
+    import shutil
+    import subprocess
+    import tempfile
+
+    from PIL import Image
+
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        raise ValueError("Video input needs PyAV (pip install av) or ffmpeg on PATH.")
+    with tempfile.NamedTemporaryFile(suffix=".video") as f:
+        f.write(blob)
+        f.flush()
+        try:
+            probe = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-select_streams",
+                    "v:0",
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=nb_read_packets,avg_frame_rate,width,height:format=format_name",
+                    "-of",
+                    "json",
+                    f.name,
+                ],
+                capture_output=True,
+                check=True,
+                timeout=120,
+            )
+            info = json.loads(probe.stdout)
+            st = info["streams"][0]
+            height, width = int(st["height"]), int(st["width"])
+            _check_video(info["format"]["format_name"], height, width)
+            num, _, den = st.get("avg_frame_rate", "0/1").partition("/")
+            fps = float(num) / float(den) if float(den or 0) else 0.0
+            total = int(st["nb_read_packets"])
+        except subprocess.CalledProcessError as e:
+            raise ValueError(
+                f"Could not read the video: {e.stderr.decode()[-300:]}"
+            ) from e
+        except (KeyError, IndexError, ValueError, json.JSONDecodeError) as e:
+            if isinstance(e, ValueError) and str(e).startswith(
+                ("Unsupported", "Video frames")
+            ):
+                raise
+            raise ValueError("Could not read the video's stream info.") from e
+        indices, size = pick(total, fps, height, width)
+        select = "+".join(f"eq(n\\,{i})" for i in indices)
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            f.name,
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"select={select}",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        frame_bytes = height * width * 3
+        frames = []
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + MAX_VIDEO_DECODE_SECONDS
+        try:
+            while len(frames) < len(indices):
+                if time.monotonic() > deadline:
+                    raise ValueError("Decoding the video took too long.")
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                image = Image.frombuffer(
+                    "RGB", (width, height), raw, "raw", "RGB", 0, 1
+                )
+                frames.append(_resized(image, size))
+        finally:
+            proc.kill()
+            proc.wait()
+    if not frames:
+        raise ValueError("The video has no frames.")
+    return frames, list(indices[: len(frames)]), fps
+
+
 def _check_image(blob: bytes) -> int:
     """Refuses what isn't an image in IMAGE_FORMATS, or declares more than
     MAX_IMAGE_PIXELS -- from the header only, nothing decoded. Returns its
@@ -492,7 +726,12 @@ def extract_images(messages: List[Any]) -> List[bytes]:
             # Only this function makes those: a client's would render an
             # image placeholder with no image behind it.
             raise ValueError("Send images as image_url parts.")
-        if "image_url" in types and not types <= {"text", "image_url", "audio"}:
+        if "image_url" in types and not types <= {
+            "text",
+            "image_url",
+            "audio",
+            "video",
+        }:
             # They'd reach the chat template as raw special tokens.
             raise ValueError(
                 "Only text, image_url and input_audio parts are supported together with images."
@@ -1121,6 +1360,20 @@ class MuseSparkImageInputs:
         return expanded, embeddings, cache_key
 
 
+class _LazyTokenizer:
+    """tokenizer.json, loaded at the first encode (video time stamps)."""
+
+    def __init__(self, path):
+        self.path, self.tok = path, None
+
+    def encode(self, text, add_special_tokens=False):
+        if self.tok is None:
+            from tokenizers import Tokenizer
+
+            self.tok = Tokenizer.from_file(str(self.path))
+        return self.tok.encode(text, add_special_tokens=add_special_tokens).ids
+
+
 class MuseGlimmerImageInputs:
     """Muse Glimmer images (processors.muse_glimmer): each <|patch|> the chat
     template puts for an image becomes <|image_start|>, one <|patch|> per
@@ -1131,7 +1384,7 @@ class MuseGlimmerImageInputs:
     # as for Qwen3.5 and Qwen4.
     MAX_IMAGE_TOKENS = 1024
 
-    def __init__(self, model, processor_config: dict, token_ids: dict):
+    def __init__(self, model, processor_config: dict, token_ids: dict, tokenizer=None):
         from .processors.muse_glimmer import IMAGE_END, IMAGE_START, Processor
 
         base = Processor.from_config(processor_config)
@@ -1147,16 +1400,91 @@ class MuseGlimmerImageInputs:
         self.patch_id = model.args.image_token_id
         self.start_id = token_ids[IMAGE_START]
         self.end_id = token_ids[IMAGE_END]
+        self.video = None
+        video_id = getattr(model.args, "video_token_id", None)
+        if (
+            video_id is not None
+            and tokenizer is not None
+            and all(t in token_ids for t in (VIDEO_START, VIDEO_SEP, VIDEO_END))
+        ):
+            self.video = VideoProcessor.from_config(
+                processor_config, model.args.vision_config or {}
+            )
+            # One ratio for the prompt and the tower (the vision config's,
+            # else the processor's, as the reference resolves it).
+            model.vision_tower.config.video_compression_ratio = (
+                self.video.video_compression_ratio
+            )
+            self.video_id = video_id
+            self.vstart, self.vsep, self.vend = (
+                token_ids[VIDEO_START],
+                token_ids[VIDEO_SEP],
+                token_ids[VIDEO_END],
+            )
+            self.tokenizer = tokenizer
+
+    @property
+    def accepts_video(self) -> bool:
+        return self.video is not None
+
+    def _video_inputs(self, videos: List[bytes]):
+        """Each video's patches, grid and prompt span (vid_start, per frame
+        pair "Time: X.Xs" and its tokens, separators, vid_end)."""
+        vp, out = self.video, []
+        budget = MAX_VIDEO_TOKENS // max(1, len(videos))
+        for blob in videos:
+
+            def pick(total, fps, height, width):
+                th, tw = vp.frame_grid(height, width)
+                per_pair = vp.tokens_per_pair(
+                    np.array([1, th // vp.patch_size, tw // vp.patch_size])
+                )
+                max_frames = min(
+                    vp.num_frames,
+                    vp.temporal_patch_size * max(1, budget // max(1, per_pair)),
+                )
+                indices = sample_frame_indices(
+                    total, fps, vp.fps, max_frames, vp.temporal_patch_size
+                )
+                return indices, (th, tw)
+
+            frames, indices, fps = decode_video(blob, pick)
+            patches, grid, times = vp.preprocess(frames, indices, fps)
+            n = vp.tokens_per_pair(grid)
+            span, key_span = [self.vstart], [self.vstart]
+            key = _IMAGE_KEY_BASE + int.from_bytes(
+                hashlib.sha256(blob).digest()[:5], "big"
+            )
+            for g, ts in enumerate(times):
+                stamp = self.tokenizer.encode(
+                    f"Time: {ts:.1f}s", add_special_tokens=False
+                )
+                end = self.vsep if g < len(times) - 1 else self.vend
+                span += stamp + [self.video_id] * n + [end]
+                key_span += stamp + [key] * n + [end]
+            out.append((patches, grid, span, key_span))
+        return out
 
     def build(
-        self, prompt: List[int], images: List[bytes]
+        self, prompt: List[int], images: List[bytes], videos: List[bytes] = None
     ) -> Tuple[List[int], mx.array, List[int]]:
+        videos = videos or []
         n_placeholders = sum(1 for t in prompt if t == self.patch_id)
         if n_placeholders != len(images):
             raise ValueError(
                 f"Chat template produced {n_placeholders} image placeholder(s) "
                 f"for {len(images)} image(s)."
             )
+        if videos and self.video is None:
+            raise ValueError("This model does not accept video inputs.")
+        n_video = sum(
+            1 for t in prompt if self.video is not None and t == self.video_id
+        )
+        if n_video != len(videos):
+            raise ValueError(
+                f"Chat template produced {n_video} video placeholder(s) for {len(videos)} video(s)."
+            )
+        vids = self._video_inputs(videos) if videos else []
         pixel_values, grids, counts = [], [], []
         merge = self.processor.merge_size**2
         for blob in images:
@@ -1170,8 +1498,13 @@ class MuseGlimmerImageInputs:
             _IMAGE_KEY_BASE + int.from_bytes(hashlib.sha256(b).digest()[:5], "big")
             for b in images
         ]
-        expanded, cache_key, img = [], [], 0
+        expanded, cache_key, img, vid = [], [], 0, 0
         for tok in prompt:
+            if vids and tok == self.video_id:
+                expanded += vids[vid][2]
+                cache_key += vids[vid][3]
+                vid += 1
+                continue
             if tok != self.patch_id:
                 expanded.append(tok)
                 cache_key.append(tok)
@@ -1181,8 +1514,10 @@ class MuseGlimmerImageInputs:
             img += 1
         embeddings = self.model.embed_with_images(
             mx.array(expanded)[None],
-            mx.array(np.concatenate(pixel_values)),
-            np.stack(grids),
+            mx.array(np.concatenate(pixel_values)) if images else None,
+            np.stack(grids) if images else None,
+            mx.array(np.concatenate([v[0] for v in vids])) if vids else None,
+            np.stack([v[1] for v in vids]) if vids else None,
         )[0]
         mx.eval(embeddings)
         return expanded, embeddings, cache_key
@@ -1360,7 +1695,10 @@ def load_image_inputs(model, model_path) -> Optional[ImageInputs]:
             return None
         cfg_path = path / "processor_config.json"
         cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-        return MuseGlimmerImageInputs(model, cfg, ids)
+        tokenizer = None
+        if (path / "tokenizer.json").exists():
+            tokenizer = _LazyTokenizer(path / "tokenizer.json")
+        return MuseGlimmerImageInputs(model, cfg, ids, tokenizer)
     if getattr(model, "model_type", None) not in ("gemma4", "gemma4_unified"):
         return None
     # Images, audio or both.

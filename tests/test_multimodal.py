@@ -621,7 +621,7 @@ class TestImageInputLimits(unittest.TestCase):
             ["hello"],  # a bare string message
             _msg({"type": "image"}),  # a placeholder without an image
             _msg(_img_part(uri), {"type": "input_audio", "input_audio": {}}),
-            _msg(_img_part(uri), {"type": "video"}),
+            _msg(_img_part(uri), {"type": "video_url"}),
             "not a list",
         ):
             with self.assertRaises(ValueError, msg=repr(messages)[:80]):

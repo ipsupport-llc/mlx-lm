@@ -34,6 +34,10 @@ TOKENIZER_DEFAULTS = {
 }
 
 
+# Sliding-window cache slots kept beyond the window (DFlash 2 blocks are 16).
+ROLLBACK_SLACK = 16
+
+
 @dataclass
 class ModelArgs(BaseModelArgs):
     model_type: str = "muse_glimmer"
@@ -59,6 +63,7 @@ class ModelArgs(BaseModelArgs):
     output_multiplier: float = 0.19611613513818404
     vision_config: Optional[dict] = None
     image_token_id: Optional[int] = None
+    video_token_id: Optional[int] = None
     out_hidden_size: Optional[int] = None
     projector_hidden_size: int = 4096
     projector_hidden_act: str = "gelu"
@@ -309,32 +314,69 @@ class Model(nn.Module):
         cap = self.args.final_logit_softcapping
         return mx.tanh(out / cap) * cap
 
-    def image_features(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
+    def image_features(
+        self, pixel_values: mx.array, grid_thw: np.ndarray, pool_factor: int = 1
+    ) -> mx.array:
         """Image tokens [N, hidden_size], one row per merged patch, in the
-        order `grid_thw` lists the images."""
-        features = self.vision_tower(pixel_values, grid_thw)
+        order `grid_thw` lists the images (videos: pool_factor, see
+        video_features)."""
+        features = self.vision_tower(pixel_values, grid_thw, pool_factor)
         features = self.vision_adapter(features)
         features = self.vision_projection(features)
         # The perception embedding norm: the same scaleless RMSNorm as the
         # text embeddings, so image rows enter the decoder on that scale.
         return mx.fast.rms_norm(features, None, self.model.embed_eps)
 
-    def embed_with_images(
-        self, input_ids: mx.array, pixel_values: mx.array, grid_thw: np.ndarray
-    ) -> mx.array:
-        """Token embeddings [1, L, H] with the image placeholder rows
-        replaced by the image features, in order."""
-        embeds = self.model.embed(input_ids)
-        features = self.image_features(pixel_values, grid_thw)
-        mask = (input_ids == self.args.image_token_id)[0]
+    def video_features(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
+        """Video tokens [N, hidden_size]: each frame pair (grid_thw's t) is
+        encoded on its own, then pooled by the config's
+        video_compression_ratio (Glimmer 1.5: 2 x 2) before the merge."""
+        return self.image_features(
+            pixel_values, grid_thw, self.vision_tower.video_pool_factor
+        )
+
+    def _place(self, embeds, input_ids, token_id, features, what):
+        mask = (input_ids == token_id)[0]
         positions = mx.array(
             [i for i, m in enumerate(mask.tolist()) if m], dtype=mx.int32
         )
         if positions.shape[0] != features.shape[0]:
             raise ValueError(
-                f"{positions.shape[0]} image tokens for {features.shape[0]} image features"
+                f"{positions.shape[0]} {what} tokens for {features.shape[0]} {what} features"
             )
-        embeds[0, positions] = features.astype(embeds.dtype)
+        if positions.shape[0]:
+            embeds[0, positions] = features.astype(embeds.dtype)
+
+    def embed_with_images(
+        self,
+        input_ids: mx.array,
+        pixel_values: Optional[mx.array],
+        grid_thw: Optional[np.ndarray],
+        video_pixel_values: Optional[mx.array] = None,
+        video_grid_thw: Optional[np.ndarray] = None,
+    ) -> mx.array:
+        """Token embeddings [1, L, H] with the image placeholder rows
+        replaced by the image features and the video placeholder rows by
+        the video features, in order."""
+        embeds = self.model.embed(input_ids)
+        if pixel_values is not None:
+            self._place(
+                embeds,
+                input_ids,
+                self.args.image_token_id,
+                self.image_features(pixel_values, grid_thw),
+                "image",
+            )
+        if video_pixel_values is not None:
+            if self.args.video_token_id is None:
+                raise ValueError("This checkpoint has no video_token_id.")
+            self._place(
+                embeds,
+                input_ids,
+                self.args.video_token_id,
+                self.video_features(video_pixel_values, video_grid_thw),
+                "video",
+            )
         return embeds
 
     def sanitize(self, weights):
@@ -381,12 +423,26 @@ class Model(nn.Module):
     def n_kv_heads(self):
         return self.args.num_key_value_heads
 
+    def restore_cache_slack(self, cache):
+        """Set the rollback slack on sliding-window caches this model made
+        (a cache rebuilt from its state or a batch has none)."""
+        size = self.args.sliding_window + ROLLBACK_SLACK
+        for c in cache:
+            if isinstance(c, RotatingKVCache) and c.max_size == size and c.keep == 0:
+                c.slack = ROLLBACK_SLACK
+
     def make_cache(self):
         caches = []
         for lt in self.args.layer_types:
             if lt == "sliding_attention":
+                # 16 slots past the window (masked out, see _masks): a
+                # speculative block can be rolled back after the window fills.
                 caches.append(
-                    RotatingKVCache(max_size=self.args.sliding_window, keep=0)
+                    RotatingKVCache(
+                        max_size=self.args.sliding_window + ROLLBACK_SLACK,
+                        keep=0,
+                        slack=ROLLBACK_SLACK,
+                    )
                 )
             else:
                 caches.append(KVCache())

@@ -10,6 +10,7 @@
 # index/weight math over grid_thw + config scalars (no model weights), so
 # they are reimplemented here directly in MLX/NumPy rather than imported.
 
+import math
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -35,6 +36,12 @@ class VisionConfig:
     layer_norm_eps: float = 1e-5
     layer_types: list = field(default_factory=list)
     rope_theta: float = 10000.0
+    # Glimmer 1.5+: the position table is sampled with meshgrid indexing="ij";
+    # 1.0 used indexing="xy", which swaps height and width.
+    use_ij_pos_encoding: bool = False
+    # Glimmer 1.5+: video features are average-pooled over sqrt(ratio) x
+    # sqrt(ratio) patch blocks before the pixel shuffle (1 = no pooling).
+    video_compression_ratio: int = 1
 
     def __post_init__(self):
         if not self.layer_types:
@@ -176,6 +183,24 @@ def get_pixel_shuffle_index(grid_thw: np.ndarray, merge_size: int) -> mx.array:
     return mx.array(np.concatenate(indices))
 
 
+def pool_frames(
+    x: mx.array, grid_thw: np.ndarray, pool: int
+) -> tuple[mx.array, np.ndarray]:
+    """Average contiguous pool x pool blocks of each frame's raster-order
+    patch grid (in float32); returns the rows and the pooled grid."""
+    dim = x.shape[-1]
+    out, offset = [], 0
+    for t, h, w in grid_thw:
+        t, h, w = int(t), int(h), int(w)
+        n = t * h * w
+        frames = x[offset : offset + n].astype(mx.float32)
+        frames = frames.reshape(t, h // pool, pool, w // pool, pool, dim)
+        out.append(frames.mean(axis=(2, 4)).reshape(-1, dim).astype(x.dtype))
+        offset += n
+    pooled = np.array([[t, h // pool, w // pool] for t, h, w in grid_thw])
+    return mx.concatenate(out, axis=0), pooled
+
+
 def rotate_half(x: mx.array) -> mx.array:
     x1, x2 = mx.split(x, 2, axis=-1)
     return mx.concatenate([-x2, x1], axis=-1)
@@ -227,14 +252,16 @@ class PatchEmbed(nn.Module):
             config.pos_emb_height * config.pos_emb_width, config.hidden_size
         )
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def __call__(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
         embeddings = self.patch_embedding(pixel_values)
-        # Patch (h, w) reads the table at (w, h), as the reference does
+        # 1.0: patch (h, w) reads the table at (w, h), as the reference does
         # (transformers passes grid_thw[:, [0, 2, 1]]): it matters for
-        # non-square images.
+        # non-square images. 1.5 (use_ij_pos_encoding) reads it at (h, w).
+        grid = grid_thw if self.use_ij_pos_encoding else grid_thw[:, [0, 2, 1]]
         indices, weights = get_interpolation_indices_weights(
-            grid_thw[:, [0, 2, 1]], self.num_grid_per_side
+            grid, self.num_grid_per_side
         )
         pos = self.position_embedding_table(indices) * weights[:, :, None]
         return embeddings + pos.sum(axis=1).astype(embeddings.dtype)
@@ -312,7 +339,28 @@ class VisionModel(nn.Module):
         self.layers = [EncoderLayer(config) for _ in range(config.num_hidden_layers)]
         self.ln_post = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
-    def __call__(self, pixel_values: mx.array, grid_thw: np.ndarray) -> mx.array:
+    @property
+    def video_pool_factor(self) -> int:
+        ratio = int(self.config.video_compression_ratio or 1)
+        pool = math.isqrt(ratio)
+        if ratio < 1 or pool * pool != ratio:
+            raise ValueError(
+                f"video_compression_ratio must be a perfect square, got {ratio}"
+            )
+        return pool
+
+    def __call__(
+        self, pixel_values: mx.array, grid_thw: np.ndarray, pool_factor: int = 1
+    ) -> mx.array:
+        """Merged vision tokens; `pool_factor` > 1 (videos) averages each
+        pool x pool patch block of every frame first, as the reference does
+        (vLLM's _pool_video_features, llama.cpp's video pool)."""
+        grid_thw = np.asarray(grid_thw)
+        div = self.merge_size * pool_factor
+        if np.any(grid_thw[:, 1] % div) or np.any(grid_thw[:, 2] % div):
+            raise ValueError(
+                f"Vision grid {grid_thw.tolist()} isn't divisible by {div}"
+            )
         cu_seqlens = get_cu_seqlens(grid_thw)
         window_index, cu_window_seqlens = get_window_index(
             grid_thw, self.window_size, self.config.patch_size
@@ -339,6 +387,8 @@ class VisionModel(nn.Module):
         x = x[reverse]
         x = self.ln_post(x)
 
+        if pool_factor > 1:
+            x, grid_thw = pool_frames(x, grid_thw, pool_factor)
         shuffle_index = get_pixel_shuffle_index(grid_thw, self.merge_size)
         x = x[shuffle_index]
         dim = x.shape[-1]

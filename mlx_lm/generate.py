@@ -24,10 +24,12 @@ from .models.cache import (
     QuantizedRotatingKVCache,
     RotatingKVCache,
     TokenBuffer,
+    can_rollback_cache,
     fit_group_size,
     load_prompt_cache,
     make_prompt_cache,
     quantized_head_dims,
+    rollback_cache,
     stays_trimmable,
     trim_prompt_cache,
 )
@@ -1652,11 +1654,17 @@ def dflash_generate_step(
     if num_draft_tokens is not None:
         max_drafts = max(0, min(max_drafts, num_draft_tokens))
     cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
+    if hasattr(model, "restore_cache_slack"):
+        # A reloaded or batch-extracted cache lost its slack attribute.
+        model.restore_cache_slack(cache)
     exact_rollback = hasattr(lm, "rollback_speculative_cache") and hasattr(
         lm, "backbone"
     )
-    if not exact_rollback and not stays_trimmable(cache):
-        # A sliding window stops being trimmable once full.
+    if not exact_rollback and not (
+        stays_trimmable(cache) or can_rollback_cache(cache, max_drafts)
+    ):
+        # A sliding window stops being trimmable once full, unless it keeps
+        # enough slots beyond the attention window (RotatingKVCache.slack).
         raise ValueError("The model's cache can't be rolled back for DFlash.")
     draft_model.bind(model)
     draft_cache = draft_model.make_cache()
@@ -1674,7 +1682,7 @@ def dflash_generate_step(
         if exact_rollback:
             lm.rollback_speculative_cache(cache, sink, keep, block)
         elif block > keep:
-            trim_prompt_cache(cache, block - keep)
+            rollback_cache(cache, block - keep)
 
     def _sample(logits):
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
@@ -1769,7 +1777,7 @@ def dflash_generate_step(
                                 cache, fixup[1], fixup[2], fixup[3] + 0
                             )
                         else:
-                            trim_prompt_cache(cache, fixup[3] - fixup[2])
+                            rollback_cache(cache, fixup[3] - fixup[2])
                     else:
                         model(fixup[1].reshape(1, 1), cache=cache)
                     mx.eval([c.state for c in cache])

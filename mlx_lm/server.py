@@ -115,7 +115,7 @@ def _fraction(value):
     return x
 
 
-from .multimodal import extract_media, load_image_inputs
+from .multimodal import extract_media, extract_videos, load_image_inputs
 from .multimodal import vision_spans as multimodal_vision_spans
 from .sample_utils import greedy_sampler, make_logits_processors, make_sampler
 from .utils import (
@@ -260,7 +260,7 @@ def process_message_content(messages):
     for message in messages:
         content = message.get("content")
         if isinstance(content, list) and any(
-            fragment.get("type") in ("image", "audio") for fragment in content
+            fragment.get("type") in ("image", "audio", "video") for fragment in content
         ):
             # Image request (image_url parts were already extracted and
             # rewritten to {"type": "image"} by multimodal.extract_images):
@@ -356,6 +356,8 @@ class CompletionRequest:
     images: Optional[List[bytes]] = None
     # Audio clips (16 kHz mono float32, multimodal.extract_media), in order.
     audios: Optional[List[Any]] = None
+    # Video files (multimodal.extract_videos), in order.
+    videos: Optional[List[bytes]] = None
     # The prompt as tokens, used as is (no template): a request carried on
     # after its thinking budget ran out.
     prompt_tokens: Optional[List[int]] = None
@@ -1048,7 +1050,11 @@ class ResponseGenerator:
     def _uses_speculation(self, args, request=None):
         """Whether the single path would serve this request speculatively
         (an MTP head or the draft model)."""
-        if getattr(request, "images", None) or getattr(request, "audios", None):
+        if (
+            getattr(request, "images", None)
+            or getattr(request, "audios", None)
+            or getattr(request, "videos", None)
+        ):
             return False
         return (
             self._uses_mtp(args)
@@ -1073,7 +1079,9 @@ class ResponseGenerator:
         # Image requests need their input embeddings built up front (see
         # _serve_single); BatchGenerator only takes token segments.
         has_images = bool(
-            getattr(request, "images", None) or getattr(request, "audios", None)
+            getattr(request, "images", None)
+            or getattr(request, "audios", None)
+            or getattr(request, "videos", None)
         )
         return (
             self.model_provider.is_batchable
@@ -1534,8 +1542,13 @@ class ResponseGenerator:
             draft_model = self.model_provider.draft_model
 
             image_inputs = None
-            if request.images or request.audios:
+            if request.images or request.audios or request.videos:
                 image_inputs = self.model_provider.image_inputs
+                if request.videos and not getattr(image_inputs, "accepts_video", False):
+                    raise ValueError(
+                        "This model does not accept video inputs. Use a model "
+                        "that sees video or remove the video."
+                    )
                 if request.images and (
                     image_inputs is None
                     or not getattr(image_inputs, "accepts_images", True)
@@ -1567,6 +1580,10 @@ class ResponseGenerator:
                 if request.audios:
                     prompt, input_embeddings, cache_prompt = image_inputs.build(
                         prompt, request.images or [], request.audios
+                    )
+                elif request.videos:
+                    prompt, input_embeddings, cache_prompt = image_inputs.build(
+                        prompt, request.images or [], videos=request.videos
                     )
                 else:
                     prompt, input_embeddings, cache_prompt = image_inputs.build(
@@ -1838,6 +1855,7 @@ class ResponseGenerator:
             request.request_type != "chat"
             or getattr(request, "images", None)
             or getattr(request, "audios", None)
+            or getattr(request, "videos", None)
         ):
             return
         message = self._answer_as_sent_back(
@@ -2971,6 +2989,7 @@ class APIHandler(BaseHTTPRequestHandler):
             if budget is not None and (
                 request.images
                 or request.audios
+                or getattr(request, "videos", None)
                 or not getattr(tokenizer, "has_thinking", False)
                 or ctx.model_key != provider.model_key
             ):
@@ -3318,6 +3337,7 @@ class APIHandler(BaseHTTPRequestHandler):
         self.object_type = "chat.completion.chunk" if self.stream else "chat.completion"
 
         messages = body["messages"]
+        videos = extract_videos(messages)
         images, audios = extract_media(messages)
 
         return CompletionRequest(
@@ -3328,6 +3348,7 @@ class APIHandler(BaseHTTPRequestHandler):
             body.get("role_mapping"),
             images=images or None,
             audios=audios or None,
+            videos=videos or None,
         )
 
     def handle_text_completions(self) -> CompletionRequest:
