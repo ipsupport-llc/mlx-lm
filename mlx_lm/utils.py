@@ -835,7 +835,16 @@ def load_model(
         ValueError: If the model class or args class are not found or cannot be
             instantiated, or if the config requests a custom ``model_file`` and
             ``trust_remote_code`` is not enabled.
+        MemoryError: If memory is pressed and swap can't grow (too little
+            free disk), unless ``lazy``: a load then can stall the whole
+            machine.
     """
+    from . import memory_status
+
+    # Not for a lazy load (convert, quantize): nothing is read in yet.
+    exhausted = None if lazy else memory_status.swap_exhausted()
+    if exhausted:
+        raise MemoryError(exhausted)
     config = load_config(model_path)
     if model_config is not None:
         config.update(model_config)
