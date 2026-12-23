@@ -215,15 +215,21 @@ class _Budget:
             return
         # Resizing copies every layer's slots: only for a real change, and
         # growing not often (free memory moves with the file cache).
-        n, current = max(self.slots(), self.min_slots), self.stores[0].capacity
+        # Layers can have different expert counts (Puzzle checkpoints): each
+        # holds at most its own.
+        n = max(self.slots(), self.min_slots)
+        targets = [min(n, s.experts) for s in self.stores]
+        want = max(targets)
+        current = max(s.capacity for s in self.stores)
         since = now - self.resized
-        shrink = n < current and (
-            (pressed and since >= self.SHRINK_SECONDS) or n <= current * 0.85
+        shrink = want < current and (
+            (pressed and since >= self.SHRINK_SECONDS) or want <= current * 0.85
         )
-        grow = n >= current * 1.25 and since >= self.GROW_SECONDS
+        grow = want >= current * 1.25 and since >= self.GROW_SECONDS
         if shrink or grow:
-            for s in self.stores:
-                s.resize(n)
+            for s, t in zip(self.stores, targets):
+                if t != s.capacity:
+                    s.resize(t)
             # The old slots go back to the system, not to MLX's buffer cache.
             mx.clear_cache()
             self.resized = now
@@ -492,11 +498,17 @@ def _guesser(holder):
             if isinstance(getattr(owner, name, None), mx.array):
                 bias = getattr(owner, name)
 
+    unusable = []
+
     def guess(x, k):
+        if unusable:
+            return None
         try:
             out = gate(x)
         except ValueError:
-            # The experts' input isn't the router's (a latent projection).
+            # The experts' input isn't the router's (a latent projection):
+            # no guesses from this router.
+            unusable.append(True)
             return None
         if isinstance(out, (tuple, list)):
             return next((o for o in out if o.dtype in _INT_TYPES), None)

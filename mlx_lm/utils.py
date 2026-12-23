@@ -836,11 +836,13 @@ def load_model(
             instantiated, or if the config requests a custom ``model_file`` and
             ``trust_remote_code`` is not enabled.
         MemoryError: If memory is pressed and swap can't grow (too little
-            free disk): a load then can stall the whole machine.
+            free disk), unless ``lazy``: a load then can stall the whole
+            machine.
     """
     from . import memory_status
 
-    exhausted = memory_status.swap_exhausted()
+    # Not for a lazy load (convert, quantize): nothing is read in yet.
+    exhausted = None if lazy else memory_status.swap_exhausted()
     if exhausted:
         raise MemoryError(exhausted)
     config = load_config(model_path)

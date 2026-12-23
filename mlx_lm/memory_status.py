@@ -136,8 +136,37 @@ def total_bytes():
     return _sysctl_int("hw.memsize")
 
 
+class _SwapUsage(ctypes.Structure):
+    _fields_ = [
+        ("xsu_total", ctypes.c_uint64),
+        ("xsu_avail", ctypes.c_uint64),
+        ("xsu_used", ctypes.c_uint64),
+        ("xsu_pagesize", ctypes.c_uint32),
+        ("xsu_encrypted", ctypes.c_bool),
+    ]
+
+
+def _swap_avail():
+    """Unused space in the swap files there are now (vm.swapusage)."""
+    lib = _lib()
+    if lib is None:
+        return None
+    usage = _SwapUsage()
+    size = ctypes.c_size_t(ctypes.sizeof(usage))
+    if (
+        lib.sysctlbyname(
+            b"vm.swapusage", ctypes.byref(usage), ctypes.byref(size), None, 0
+        )
+        != 0
+    ):
+        return None
+    return usage.xsu_avail
+
+
 def swap_room_bytes():
-    """Free disk space swap can still grow into, or None if not known."""
+    """What swap can still take: the unused part of its files and the free
+    disk space new ones can go in (APFS purgeable space not counted: it
+    may not be freed in time). None if not known."""
     if sys.platform != "darwin":
         return None
     for path in (_SWAP_VOLUME, "/"):
@@ -145,7 +174,7 @@ def swap_room_bytes():
             st = os.statvfs(path)
         except OSError:
             continue
-        return st.f_bavail * st.f_frsize
+        return st.f_bavail * st.f_frsize + (_swap_avail() or 0)
     return None
 
 
@@ -171,7 +200,7 @@ def swap_exhausted():
     if level != CRITICAL or room is None or room >= LOW_SWAP_ROOM:
         return None
     return (
-        f"Memory is under pressure and only {room / 2**30:.1f} GB of disk is "
-        "free for swap: not loading a model now. Free up disk space or "
+        f"Memory is under pressure and swap has only {room / 2**30:.1f} GB "
+        "left on the disk: not loading a model now. Free up disk space or "
         "memory and try again."
     )
