@@ -2,7 +2,8 @@
 
 """Routed experts left on disk: run a MoE model that doesn't fit memory.
 
-Each offloaded ``SwitchGLU`` keeps `capacity` of its experts in slot arrays
+Each offloaded ``SwitchGLU`` (or ``SwitchMLP``: Nemotron-H's fc1/fc2
+experts) keeps `capacity` of its experts in slot arrays
 it computes from with ``gather_qmm``, least recently used out first (one
 LRU per layer: layers run in a fixed cycle). A step waits for the router
 and reads the experts it needs and doesn't have with ``pread`` straight
@@ -51,11 +52,14 @@ _DTYPES = {
     "F16": (np.float16, mx.float16),
     "F32": (np.float32, mx.float32),
 }
-_PARTS = [
-    (p, k)
-    for p in ("gate_proj", "up_proj", "down_proj")
-    for k in ("weight", "scales", "biases")
-]
+_GLU = ("gate_proj", "up_proj", "down_proj")
+_MLP = ("fc1", "fc2")
+
+
+def _parts(projections):
+    return [(p, k) for p in projections for k in ("weight", "scales", "biases")]
+
+
 # Calls with at most this many tokens read the next layer's guess ahead.
 _DECODE_TOKENS = 4
 
@@ -74,10 +78,11 @@ def _tensor_index(model_path):
     return out
 
 
-def _file_prefix(module_path, index):
+def _file_prefix(module_path, index, first="gate_proj"):
     """The checkpoint's name for a module: the same "layers.N...." tail and
     the same names before it in any order ("language_model.model" is
-    "model.language_model" on disk). None if not exactly one matches."""
+    "model.language_model" on disk). `first`: the module's first
+    projection. None if not exactly one matches."""
     i = module_path.find("layers.")
     if i < 0:
         return None
@@ -85,9 +90,9 @@ def _file_prefix(module_path, index):
     head = Counter(filter(None, module_path[:i].split(".")))
     found = []
     for k in index:
-        if not k.endswith(".gate_proj.weight"):
+        if not k.endswith(f".{first}.weight"):
             continue
-        prefix = k[: -len(".gate_proj.weight")]
+        prefix = k[: -len(f".{first}.weight")]
         j = prefix.find("layers.")
         if (
             j >= 0
@@ -390,17 +395,21 @@ class _ExpertStore:
 
 
 def _switch_classes():
-    """The SwitchGLU and QuantizedSwitchLinear classes: models.switch_layers
-    and layers.moe (newer model packages) each have their own."""
-    glus, linears = [switch_layers.SwitchGLU], [switch_layers.QuantizedSwitchLinear]
+    """The expert modules' classes with their projections, and the
+    QuantizedSwitchLinear classes: models.switch_layers and layers.moe
+    (newer model packages) each have their own."""
+    kinds = [(switch_layers.SwitchGLU, _GLU), (switch_layers.SwitchMLP, _MLP)]
+    linears = [switch_layers.QuantizedSwitchLinear]
     try:
         from .layers import moe
 
-        glus.append(moe.SwitchGLU)
+        kinds.append((moe.SwitchGLU, _GLU))
+        if hasattr(moe, "SwitchMLP"):
+            kinds.append((moe.SwitchMLP, _MLP))
         linears.append(moe.QuantizedSwitchLinear)
     except ImportError:
         pass
-    return tuple(glus), tuple(linears)
+    return kinds, tuple(linears)
 
 
 _OFFLOADED = {}
@@ -484,7 +493,11 @@ def _guesser(holder):
                 bias = getattr(owner, name)
 
     def guess(x, k):
-        out = gate(x)
+        try:
+            out = gate(x)
+        except ValueError:
+            # The experts' input isn't the router's (a latent projection).
+            return None
         if isinstance(out, (tuple, list)):
             return next((o for o in out if o.dtype in _INT_TYPES), None)
         s = out.astype(mx.float32)
@@ -532,29 +545,31 @@ def offload_experts(model, model_path, share, read_ahead=True, page_cache=True):
     applies to."""
     index = _tensor_index(model_path)
     auto = str(share).lower() == "auto"
-    glu_classes, linear_classes = _switch_classes()
+    kinds, linear_classes = _switch_classes()
     found = []
     for name, m in model.named_modules():
-        if not isinstance(m, glu_classes) or isinstance(m, OffloadedSwitchGLU):
+        if isinstance(m, OffloadedSwitchGLU):
+            continue
+        projections = next((p for cls, p in kinds if isinstance(m, cls)), None)
+        if projections is None:
             continue
         if not all(
-            isinstance(getattr(m, p, None), linear_classes)
-            for p in ("gate_proj", "up_proj", "down_proj")
+            isinstance(getattr(m, p, None), linear_classes) for p in projections
         ):
             continue
         if any(
             getattr(getattr(m, p), "global_scale", None) is not None
-            for p in ("gate_proj", "up_proj", "down_proj")
+            for p in projections
         ):
             continue  # per-expert nvfp4 scales: not handled here
-        if any("bias" in getattr(m, p) for p in ("gate_proj", "up_proj", "down_proj")):
+        if any("bias" in getattr(m, p) for p in projections):
             continue  # experts with a linear bias: kept in memory
-        prefix = _file_prefix(name, index)
+        prefix = _file_prefix(name, index, projections[0])
         if prefix is None:
             continue
         slices = {}
         experts = None
-        for p, k in _PARTS:
+        for p, k in _parts(projections):
             key = f"{prefix}.{p}.{k}"
             if key not in index:
                 continue

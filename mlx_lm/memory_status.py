@@ -9,9 +9,15 @@ On macOS from the kernel's own counters (``host_statistics64``, the
 
 import ctypes
 import ctypes.util
+import os
 import sys
 
 NORMAL, WARN, CRITICAL = 1, 2, 4
+
+# Below this much free disk space macOS can't add swap files (1 GB each):
+# a pressed system then has nowhere to page out to and stalls.
+LOW_SWAP_ROOM = 3 << 30
+_SWAP_VOLUME = "/System/Volumes/VM"
 
 _HOST_VM_INFO64 = 4
 
@@ -130,7 +136,42 @@ def total_bytes():
     return _sysctl_int("hw.memsize")
 
 
+def swap_room_bytes():
+    """Free disk space swap can still grow into, or None if not known."""
+    if sys.platform != "darwin":
+        return None
+    for path in (_SWAP_VOLUME, "/"):
+        try:
+            st = os.statvfs(path)
+        except OSError:
+            continue
+        return st.f_bavail * st.f_frsize
+    return None
+
+
 def pressure():
-    """NORMAL, WARN or CRITICAL, or None if not known."""
+    """NORMAL, WARN or CRITICAL, or None if not known. Pressed with too
+    little disk left for swap counts as CRITICAL: nothing more can be
+    paged out."""
     level = _sysctl_int("kern.memorystatus_vm_pressure_level")
-    return level if level in (NORMAL, WARN, CRITICAL) else None
+    if level not in (NORMAL, WARN, CRITICAL):
+        return None
+    if level == WARN:
+        room = swap_room_bytes()
+        if room is not None and room < LOW_SWAP_ROOM:
+            return CRITICAL
+    return level
+
+
+def swap_exhausted():
+    """The system is pressed and swap can't grow: loading a model now can
+    stall the whole machine. A message saying so, or None."""
+    level = pressure()
+    room = swap_room_bytes()
+    if level != CRITICAL or room is None or room >= LOW_SWAP_ROOM:
+        return None
+    return (
+        f"Memory is under pressure and only {room / 2**30:.1f} GB of disk is "
+        "free for swap: not loading a model now. Free up disk space or "
+        "memory and try again."
+    )
