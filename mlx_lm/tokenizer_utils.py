@@ -746,6 +746,12 @@ def _infer_tool_parser(tokenizer):
             return "inkling2"
         elif "<function_calls>" in chat_template:
             return "olmo3"
+        elif (
+            "<|tool_call|>" in chat_template
+            and "<|/tool_call|>" in chat_template
+            and "<|tool_response|>" in chat_template
+        ):
+            return "aion_instruct"
         elif "<tool_call>" in chat_template and "tool_call.name" in chat_template:
             return "json_tools"
 

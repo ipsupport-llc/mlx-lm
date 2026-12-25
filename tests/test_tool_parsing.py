@@ -5,6 +5,7 @@ import json
 import unittest
 
 from mlx_lm.tool_parsers import (
+    aion_instruct,
     deepseek_dsml,
     function_gemma,
     gemma4,
@@ -39,6 +40,10 @@ class TestToolParsing(unittest.TestCase):
             (
                 "multiply<arg_key>a</arg_key><arg_value>12234585</arg_value><arg_key>b</arg_key><arg_value>48838483920</arg_value>",
                 glm47,
+            ),
+            (
+                '{"name": "multiply", "arguments": {"a": 12234585, "b": 48838483920}}',
+                aion_instruct,
             ),
             (
                 '{"name": "multiply", "arguments": {"a": 12234585, "b": 48838483920}}',
